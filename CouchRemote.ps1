@@ -42,11 +42,11 @@ $window = [Windows.Markup.XamlReader]::Parse(@"
                 </StackPanel>
             </Border>
             <StackPanel Orientation="Horizontal" Margin="0,18,0,10">
-                <Button Name="Run" Content="Start receiver" Margin="0,0,10,0"/>
+                <Button Name="Run" Content="Start locked" Margin="0,0,10,0"/>
                 <Button Name="Files" Content="Open local files" Background="#CEDDEE"/>
             </StackPanel>
             <TextBlock Name="Status" TextWrapping="Wrap" Foreground="#B2ECDD"/>
-            <TextBlock Text="Yellow pauses input. Hold Back to leave. Close the receiver console to stop."
+            <TextBlock Text="Ctrl+Alt+F9 allows one session. Ctrl+Alt+F10 stops it. Press Back on the LG remote for controls."
                        Foreground="#B4C7DC" Margin="0,12,0,0" TextWrapping="Wrap"/>
         </StackPanel>
     </ScrollViewer>
@@ -80,7 +80,7 @@ $window.FindName('Package').Add_Click({
 $window.FindName('Run').Add_Click({
     try {
         Start-Process -FilePath $exe -ArgumentList 'run' -WindowStyle Normal
-        $status.Text = 'Check the receiver console for connection status. Use Ctrl+C there to stop.'
+        $status.Text = 'Start locked. Arm on the PC, then open Couch Remote on the TV within 60 seconds.'
     } catch { $status.Text = $_.Exception.Message }
 })
 $window.FindName('Files').Add_Click({ Invoke-Item -LiteralPath $folder })

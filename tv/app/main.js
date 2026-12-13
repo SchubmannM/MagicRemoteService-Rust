@@ -1,423 +1,320 @@
 "use strict";
-var strPath = webOS.fetchAppRootPath();
-var config = new XMLHttpRequest();
-config.open("GET", strPath + "/config.json", false);
+
+const root=webOS.fetchAppRootPath();
+const config=new XMLHttpRequest();
+config.open("GET",root+"/config.json",false);
 config.send(null);
-var cfg = JSON.parse(config.responseText);
+const cfg=JSON.parse(config.responseText);
 if (!/^[a-f0-9]{64}$/.test(cfg.capability) || !/^HDMI_[1-4]$/.test(cfg.inputId) ||
-    cfg.inputAppId !== "com.webos.app.hdmi" + cfg.inputId.slice(-1)) throw new Error("Missing pairing");
+    cfg.inputAppId!=="com.webos.app.hdmi"+cfg.inputId.slice(-1)) throw new Error("Missing pairing");
 
-var deVideo = document.getElementById("video");
-var deKeyboard = document.getElementById("keyboard");
-var TOAST_DURATION = 2000, iToastTimer = 0, deScreenToast = null;
-var SENSOR_DEAD_ZONE = 0.04, SCROLL_VELOCITY_MULTIPLIER = 0.07;
-var SCROLL_FRICTION = 0.85, SCROLL_STOP_THRESHOLD = 0.3, SCROLL_FRAME_INTERVAL = 16;
-var uiRemoteEvent = 200, uiLongClick = 1500, iLongClickThreshold = 3;
-var dScrollSpeed = cfg.scrollSpeed || 1, dCursorSpeed = cfg.cursorSpeed || 1, arrVersion = [11];
-uiLongClick = cfg.longClick || 1500;
-var noSignal = false;
-var state = {visible:!document.hidden,focused:document.hasFocus(),signal:false,paused:false};
-var ready = false, queue = [], pending = false, backTimer = 0;
-var service = "luna://" + cfg.appId + ".service";
-
-function Toast(strTitle, strMessage) {
-	if(iToastTimer) { clearTimeout(iToastTimer); iToastTimer = 0; }
-	if(ScreenExist(deScreenToast)) {
-		ScreenCancel(deScreenToast, false);
-	}
-	deScreenToast = document.createElement("div");
-	deScreenToast.className = "screen flex justify-center align-flex-end";
-	var deToast = document.createElement("div");
-	deToast.className = "window toast";
-	deToast.style.padding = "0.6rem 1.8rem";
-	deToast.style.marginBottom = "1rem";
-	deToast.style.minWidth = "auto";
-	deToast.style.borderRadius = "1.5rem";
-	deToast.style.opacity = "0.85";
-	deToast.addEventListener("click", function() {
-		ScreenCancel(deScreenToast, false);
-	});
-	var dePopupMessage = document.createElement("div");
-	dePopupMessage.style.fontSize = "1.2rem";
-	dePopupMessage.style.margin = "0.3rem";
-	dePopupMessage.innerText = strMessage || strTitle;
-	deToast.appendChild(dePopupMessage);
-	deScreenToast.appendChild(deToast);
-	document.body.appendChild(deScreenToast);
-	iToastTimer = setTimeout(function() {
-		iToastTimer = 0;
-		if(ScreenExist(deScreenToast)) {
-			ScreenCancel(deScreenToast, false);
-		}
-	}, TOAST_DURATION);
+const $=id=>document.getElementById(id);
+const pad=$("pad"), panel=$("panel"), keyboard=$("keyboard");
+const hdmi=cfg.inputId.replace("_"," ");
+const service="luna://"+cfg.appId+".service";
+function request(uri,options) {
+    try { return webOS.service.request(uri,options); }
+    catch (_) { if (options.onFailure) options.onFailure(); }
 }
-
-function ScreenExist(el) { return el && el.parentNode; }
-function ScreenCancel(el) { el.parentNode.removeChild(el); }
-function updateCursor() {
-    if (!window.webOSSystem) return;
-    if (ready && enabled(state) && document.activeElement !== deKeyboard) {
-        webOSSystem.setCursor(strPath + "/cursor.png",0,0);
-    } else webOSSystem.setCursor("default");
+const state={mode:"home",verified:false,foreground:false,signal:false,visible:!document.hidden,focused:document.hasFocus()};
+let control, input, motion, session, heartbeat, timeout, ackTimer, tipTimer, scheduled, blurTimer;
+const menuKeys=new Set();
+let items=[], selection=0, queue=[], seq=0, waiting=0, dirty=false, releasePending=false, pressed, backTimer;
+let residualX=0,residualY=0, lastPoint=null, scrolling=0, scrollTimer;
+const mode=()=>state.mode;
+function tip(text) {
+    clearTimeout(tipTimer);
+    $("tip").textContent=text;
+    $("tip").hidden=false;
+    tipTimer=setTimeout(()=>{$("tip").hidden=true;},2800);
 }
-
-function resetInput() {
-    queue = [];
+function cursor(hide) {
+    if (window.webOSSystem) webOSSystem.setCursor(hide ? root+"/cursor.png":"default",0,0);
+}
+function channel(method,extra,callbacks={}) {
+    return request(service,{method,parameters:{capability:cfg.capability,session,...extra},...callbacks});
+}
+function deadline(ms) {
+    clearTimeout(timeout);
+    timeout=setTimeout(()=>end("Session timed out"),ms);
+}
+function reset() {
+    clearTimeout(pressed?.timer);
+    clearInterval(scrollTimer);
     clearTimeout(backTimer);
-    clearTimeout(iTimeoutLongClick);
-    iTimeoutLongClick = backTimer = 0;
-    bPositionDownSent = false;
-    if (document.activeElement === deKeyboard) deKeyboard.blur();
+    backTimer=pressed=scrollTimer=lastPoint=null;
+    scrolling=residualX=residualY=0;
+    queue=[];
 }
-function flush() {
-    pending = false;
-    var active = enabled(state);
-    if (!active) { clearTimeout(iTimeoutLongClick); iTimeoutLongClick = 0; bPositionDownSent = false; }
-    var frames = ready && active ? queue : [];
-    queue = [];
-    webOS.service.request(service, {
-        method:"frames",
-        parameters:{capability:cfg.capability,active:active,frames:frames,noSignal:noSignal && state.visible && !state.paused},
-        onFailure:function(){ ready = false; resetInput(); updateCursor(); }
-    });
+function end(reason) {
+    if (mode()==="closed") return;
+    state.mode="closed";
+    pad.hidden=panel.hidden=true;
+    reset();
+    clearInterval(heartbeat);
+    for (const t of [timeout,ackTimer,tipTimer,scheduled,blurTimer]) clearTimeout(t);
+    // A failed Luna request must not prevent the overlay from closing.
+    for (const cleanup of [
+        ()=>session && channel("stop",{}), ()=>control?.cancel(), ()=>input?.cancel(),
+        ()=>motion?.stop(), ()=>keyboard.blur(), ()=>cursor(false)
+    ]) { try { cleanup(); } catch (_) {} }
+    function close(){
+        if(window.webOSSystem && webOSSystem.close) webOSSystem.close();
+        else window.close();
+    }
+    if (typeof reason==="string" && reason) {tip(reason);setTimeout(close,1500);}
+    else close();
 }
-function enqueue(bytes) {
-    if (!ready || !enabled(state)) return;
-    if (queue.length >= 64) flush();
-    queue.push(bytes);
-    if (!pending) { pending = true; setTimeout(flush, 8); }
-}
-function SendPositionRelative(p) { enqueue([0,p.sX & 255,(p.sX>>8)&255,p.sY & 255,(p.sY>>8)&255]); }
-function SendPositionAbsolute(p) { enqueue([1,p.usX & 255,(p.usX>>8)&255,p.usY & 255,(p.usY>>8)&255]); }
-function SendWheel(w) { enqueue([2,w.sY & 255,(w.sY>>8)&255]); }
-function SendKey(k) { enqueue([4,k.usC & 255,(k.usC>>8)&255,k.bS ? 1:0]); }
-function changed() {
-    state.visible = !document.hidden;
-    state.focused = document.hasFocus();
-    if (!state.visible || !state.focused) resetInput();
-    flush();
-    updateCursor();
-}
-function exitOverlay() {
-    state.paused = true;
-    changed();
-    if (window.webOSSystem && webOSSystem.close) webOSSystem.close();
-    else window.close();
-}
-function subscribe() {
-    webOS.service.request(service,{
-        method:"control",parameters:{subscribe:true,capability:cfg.capability},
-        onSuccess:function(r){
-            if (r.leave) return exitOverlay();
-            if (typeof r.connected === "boolean") {
-                ready = r.connected;
-                if (!ready) resetInput();
-                updateCursor();
-                if (ready) Toast("PC connected");
-            }
-            if (r.keyboard && ready && enabled(state)) {
-                if (document.activeElement === deKeyboard) deKeyboard.blur();
-                else deKeyboard.focus();
-            }
-            if (r.subscribed) changed();
+
+// Exactly one outstanding batch. On a missing acknowledgement, never replay a
+// click or keep the session alive after a lost release.
+function flush(){
+    if (!session || mode()==="closed") return;
+    if (!enabled(state)) releasePending=true;
+    if (waiting) {dirty=true;return;}
+    clearTimeout(scheduled);
+    scheduled=null;
+    // Serialize a release even if the user resumes while a batch is in flight.
+    const active=enabled(state) && !releasePending;
+    releasePending=false;
+    const frames=active?queue:[];
+    if (active || !enabled(state)) queue=[];
+    dirty=false;
+    waiting=++seq;
+    ackTimer=setTimeout(()=>end("Input acknowledgement lost"),1200);
+    channel("frames",{active,frames,seq},{
+        onSuccess:r=>{
+            if (mode()==="closed") return;
+            if (r.seq!==waiting) return end("Input out of sequence");
+            clearTimeout(ackTimer);
+            waiting=0;
+            if (dirty || queue.length) flush();
         },
-        onFailure:function(){
-            ready = false; resetInput(); updateCursor();
-            setTimeout(subscribe,3000);
-        }
+        onFailure:()=>end("TV input service interrupted")
     });
 }
-document.addEventListener("visibilitychange",changed);
-window.addEventListener("focus",changed);
-window.addEventListener("blur",changed);
-deKeyboard.addEventListener("focus",updateCursor);
-deKeyboard.addEventListener("blur",updateCursor);
-deKeyboard.addEventListener("input",function(){
-    for(var i=0;i<deKeyboard.value.length;i++){
-        var c=deKeyboard.value.charCodeAt(i);
-        enqueue([5,c & 255,c>>8]);
+function push(f){
+    if (!enabled(state)) return;
+    if (queue.length>=64) return end("Input queue full");
+    queue.push(f);
+    if (!scheduled) scheduled=setTimeout(flush,8);
+}
+function key(code,down){push([4,code&255,code>>8,down?1:0]);}
+function tap(code){key(code,true);key(code,false);}
+function move(x,y) {
+    if (mode()!=="pointer" || !enabled(state)) return;
+    residualX+=x*(cfg.cursorSpeed||1);
+    residualY+=y*(cfg.cursorSpeed||1);
+    const dx=Math.trunc(residualX),dy=Math.trunc(residualY);
+    residualX-=dx;residualY-=dy;
+    if (!(dx||dy)) return;
+    if (pressed && !pressed.sent && (pressed.travel+=Math.hypot(dx,dy))>5) {
+        clearTimeout(pressed.timer);pressed.sent=true;key(1,true);
     }
-    deKeyboard.value="";
-});
-
-var pCurrent = {
-	dRhoAccelerationTotal: 0,
-	dRhoAccelerationNextReset: 0,
-	dRawX: 960,
-	dRawY: 540,
-	dX: 960,
-	dY: 540,
-	sRoundX: 960,
-	sRoundY: 540,
-	sLastRoundX: 960,
-	sLastRoundY: 540
-};
-
-function ResetQuaternion() {
-    webOS.service.request("luna://com.webos.service.mrcu",{method:"sensor/resetQuaternion"});
-}
-function Smooth2(dX, dFactor, dSpeed, dSize) {
-	var dDegree = Math.pow(dX, dSpeed);
-	return  (dFactor * dX * dDegree) / (dDegree + dSize);
+    push([0,dx&255,(dx>>8)&255,dy&255,(dy>>8)&255]);
 }
 
-function SubscriptionGetSensorData() {
-	webOS.service.request("luna://com.webos.service.mrcu", {
-		method: "sensor/getSensorData",
-		parameters: arrVersion[0] > 1 ? {
-			callbackInterval: 1,
-			subscribe: true
-		} : {
-			callbackInterval: 1,
-			subscribe: true,
-			sleep: true,
-			autoAlign: false
-		},
-		onSuccess: function(inResponse) {
-			switch(inResponse.subscribed) {
-				case undefined:
-					if(enabled(state) && ready) {
-						if(document.activeElement !== deKeyboard) {
-
-
-
-
-							var dRho = Math.sqrt(Math.pow(inResponse.gyroscope.z, 2) + Math.pow(inResponse.gyroscope.x, 2));
-							if(dRho > SENSOR_DEAD_ZONE) {
-								var dTheta = Math.atan2(inResponse.gyroscope.z, inResponse.gyroscope.x) - Math.atan2(2 * (inResponse.quaternion.q3 * inResponse.quaternion.q1 - inResponse.quaternion.q0 * inResponse.quaternion.q2), 1 - 2 * (inResponse.quaternion.q1 * inResponse.quaternion.q1 - inResponse.quaternion.q0 * inResponse.quaternion.q0));
-								var dRhoAcceleration = Smooth2(dRho, 75, 1, 0.5);
-								pCurrent.dRhoAccelerationTotal += dRhoAcceleration;
-								if(!TestRemoteEvent()) {
-									pCurrent.dX += dRhoAcceleration * dCursorSpeed * -Math.sin(dTheta);
-									pCurrent.dY += dRhoAcceleration * dCursorSpeed * -Math.cos(dTheta);
-									TestLongClick();
-									pCurrent.sRoundX = Math.round(pCurrent.dX);
-									pCurrent.sRoundY = Math.round(pCurrent.dY);
-									if(pCurrent.sLastRoundX != pCurrent.sRoundX || pCurrent.sLastRoundY != pCurrent.sRoundY) {
-										SendPositionRelative({
-											sX: pCurrent.sRoundX - pCurrent.sLastRoundX,
-											sY: pCurrent.sRoundY - pCurrent.sLastRoundY
-										});
-										pCurrent.sLastRoundX = pCurrent.sRoundX;
-										pCurrent.sLastRoundY = pCurrent.sRoundY;
-									}
-								}
-							} else {
-								if(pCurrent.dRhoAccelerationTotal > pCurrent.dRhoAccelerationNextReset) {
-									ResetQuaternion();
-									pCurrent.dRhoAccelerationNextReset += 1000;
-								}
-							}
-						} else {
-							pCurrent.dX = inResponse.coordinate.x;
-							pCurrent.dY = inResponse.coordinate.y;
-							TestLongClick();
-							pCurrent.sRoundX = pCurrent.dX;
-							pCurrent.sRoundY = pCurrent.dY;
-							if(pCurrent.sLastRoundX != pCurrent.sRoundX || pCurrent.sLastRoundY != pCurrent.sRoundY) {
-								SendPositionAbsolute({
-									usX: pCurrent.sRoundX,
-									usY: pCurrent.sRoundY
-								});
-								pCurrent.sLastRoundX = pCurrent.sRoundX;
-								pCurrent.sLastRoundY = pCurrent.sRoundY;
-							}
-						}
-					}
-					break;
-				case true:
-
-					break;
-				default:
-					console.warn("Sensor unavailable");
-					break;
-				}
-		},
-		onFailure: function(inError) {
-			switch(String(inError.errorCode)) {
-				case "1301":
-				case "1003":
-
-					setTimeout(function() {
-						SubscriptionGetSensorData();
-					}, 3000);
-					break;
-				default:
-					console.warn("Sensor unavailable");
-					break;
-			}
-		}
-	});
+function select(index) {
+    selection=(index+items.length)%items.length;
+    Array.from($("choices").children).forEach((el,i)=>el.className=i===selection?"selected":"");
+}
+function menu(title,description,options) {
+    reset();
+    pad.hidden=true;
+    cursor(false);
+    panel.hidden=false;
+    $("heading").textContent=title;
+    $("description").textContent=description;
+    $("choices").textContent="";
+    items=options;
+    options.forEach(([label,action])=>{
+        const button=document.createElement("button");
+        button.textContent=label;
+        button.onclick=()=>action();
+        $("choices").appendChild(button);
+    });
+    select(0);
+}
+function pointer() {
+    if (mode()==="closed") return;
+    state.mode="pointer";
+    clearTimeout(timeout);
+    panel.hidden=true;
+    pad.hidden=false;
+    cursor(true);
+    if (!motion) motion=startMotion(request,move);
+    flush();
+}
+function typing() {
+    clearTimeout(timeout);
+    state.mode="keyboard";
+    panel.hidden=true;
+    pad.hidden=true;
+    cursor(false);
+    keyboard.focus();
+    flush();
+}
+function actions(){
+    state.mode="menu";
+    keyboard.blur();
+    menu("PC controls","PC input paused. Use the arrows and OK. Back resumes.",[
+        ["Stop and return to TV",()=>end()],
+        ["On-screen keyboard",typing],
+        ["Steam Big Picture",()=>{pointer();tap(404);}],
+        ["Send Escape",()=>{pointer();tap(461);}],
+        ["Close PC window",()=>{pointer();tap(403);}],
+        ["Resume pointer",pointer]
+    ]);
+    flush();
+    deadline(45000);
+}
+function beginIfReady(){
+    if (mode()!=="connecting" || !state.verified || !state.foreground || !state.signal ||
+        !state.visible || !state.focused) return;
+    pointer();
+    tip("PC control on · Back for controls");
+}
+function connect(waitForInput) {
+    if (mode()!=="home") return;
+    state.mode="connecting";
+    menu("Checking PC","Arm the PC with Ctrl + Alt + F9 before connecting.",[["Cancel",()=>end()]]);
+    deadline(8000);
+    const bytes=crypto.getRandomValues(new Uint8Array(16));
+    session=Array.from(bytes,b=>b.toString(16).padStart(2,"0")).join("");
+    control=channel("control",{subscribe:true},{
+        onSuccess:r=>{
+            if (mode()==="closed") return;
+            if (r.leave) return end(r.reason);
+            if (r.subscribed && !heartbeat) heartbeat=setInterval(flush,1000);
+            if (r.connected && !state.verified) {
+                state.verified=true;
+                deadline(waitForInput?45000:25000);
+                $("heading").textContent="Waiting for "+hdmi;
+                $("description").textContent=waitForInput?"Select this input within 45 seconds.":"Allow local TV access if prompted.";
+                input=request("luna://com.webos.service.eim",{
+                    method:"getAllInputStatus",parameters:{subscribe:true},
+                    onSuccess:status=>{
+                        if (status.subscribed===false) return end("HDMI subscription unavailable");
+                        if (!status.devices && status.subscribed) return;
+                        state.signal=signal(status.devices,cfg.inputId);
+                        if (!state.signal && mode()!=="connecting") return end("HDMI signal lost");
+                        beginIfReady();
+                    },
+                    onFailure:()=>end("HDMI status unavailable")
+                });
+                if (!waitForInput && mode()!=="closed") request("luna://com.webos.applicationManager",{
+                    method:"launch",parameters:{id:cfg.inputAppId},onFailure:()=>end("HDMI launch failed")
+                });
+            }
+            if (r.target) {state.foreground=true;beginIfReady();}
+            if (r.keyboard && enabled(state)) {
+                if (mode()==="keyboard") {keyboard.blur();if(mode()==="keyboard")pointer();} else typing();
+            }
+        },
+        onFailure:()=>end("Cannot start TV service")
+    });
 }
 
-
-var iTimeoutLongClick = 0;
-var pLongClick = {
-	dX: 0,
-	dY: 0
-};
-var bPositionDownSent = false;
-function SetLongClick() {
-	if(iTimeoutLongClick) {
-		clearTimeout(iTimeoutLongClick);
-	}
-	iTimeoutLongClick = setTimeout(function() {
-		iTimeoutLongClick = 0;
-		SendKey({
-			usC: 0x02,
-			bS: true
-		});
-		SendKey({
-			usC: 0x02,
-			bS: false
-		});
-	}, uiLongClick);
-	pLongClick.dX = pCurrent.dX;
-	pLongClick.dY = pCurrent.dY;
-}
-
-function TestLongClick() {
-	if(!iTimeoutLongClick) {
-		return false;
-	} else if (Math.sqrt(Math.pow(pCurrent.dX - pLongClick.dX, 2) + Math.pow(pCurrent.dY - pLongClick.dY, 2)) > iLongClickThreshold) {
-		ResetLongClick();
-		return false;
-	} else {
-		return true;
-	}
-}
-
-function ResetLongClick() {
-	clearTimeout(iTimeoutLongClick);
-	iTimeoutLongClick = 0;
-	SendKey({
-		usC: 0x01,
-		bS: true
-	});
-	bPositionDownSent = true;
-}
-
-var iTimeoutRemoteEvent = 0;
-var dRhoAccelerationRemoteEvent = 0;
-function SetRemoteEvent() {
-	if(iTimeoutRemoteEvent) {
-		clearTimeout(iTimeoutRemoteEvent);
-	}
-	iTimeoutRemoteEvent = setTimeout(function() {
-		iTimeoutRemoteEvent = 0;
-		dRhoAccelerationRemoteEvent = 0;
-	}, uiRemoteEvent);
-	dRhoAccelerationRemoteEvent = pCurrent.dRhoAccelerationTotal + 50;
-}
-
-function TestRemoteEvent() {
-	if(!iTimeoutRemoteEvent) {
-		return false;
-	} else if(pCurrent.dRhoAccelerationTotal > dRhoAccelerationRemoteEvent) {
-		ResetRemoteEvent();
-		return false;
-	} else {
-		return true;
-	}
-}
-
-function ResetRemoteEvent() {
-	clearTimeout(iTimeoutRemoteEvent);
-	iTimeoutRemoteEvent = 0;
-	dRhoAccelerationRemoteEvent = 0;
-}
-
-function SubscriptionDomEvent() {
-	deVideo.addEventListener("mousedown", function(inEvent) {
-		if (!ready || !enabled(state)) return;
-		SetLongClick();
-		SetRemoteEvent();
-	});
-
-	deVideo.addEventListener("mouseup", function(inEvent) {
-		if(iTimeoutLongClick) {
-			ResetLongClick();
-		}
-		if(bPositionDownSent) {
-			SendKey({
-				usC: 0x01,
-				bS: false
-			});
-			bPositionDownSent = false;
-		}
-		SetRemoteEvent();
-	});
-
-	var dScrollVelocity = 0;
-	var iScrollInterval = 0;
-	function SmoothScroll() {
-		if(!ready || !enabled(state) || Math.abs(dScrollVelocity) < SCROLL_STOP_THRESHOLD) {
-			dScrollVelocity = 0;
-			clearInterval(iScrollInterval);
-			iScrollInterval = 0;
-			return;
-		}
-		var sStep = Math.sign(dScrollVelocity) * Math.max(1, Math.round(Math.abs(dScrollVelocity)));
-		SendWheel({ sY: sStep });
-		dScrollVelocity *= SCROLL_FRICTION;
-	}
-	if(arrVersion[0] > 1) {
-		deVideo.addEventListener("wheel", function(inEvent) {
-			dScrollVelocity += inEvent.deltaY * SCROLL_VELOCITY_MULTIPLIER * dScrollSpeed;
-			if(!iScrollInterval) {
-				iScrollInterval = setInterval(SmoothScroll, SCROLL_FRAME_INTERVAL);
-			}
-			SetRemoteEvent();
-		});
-	} else {
-		deVideo.addEventListener("mousewheel", function(inEvent) {
-			dScrollVelocity += inEvent.wheelDeltaY * SCROLL_VELOCITY_MULTIPLIER * dScrollSpeed;
-			if(!iScrollInterval) {
-				iScrollInterval = setInterval(SmoothScroll, SCROLL_FRAME_INTERVAL);
-			}
-			SetRemoteEvent();
-		});
-	}
-
-}
-document.addEventListener("keydown",function(e){
-    if (e.keyCode === 405) {
-        if (!e.repeat) {
-            state.paused = !state.paused;
-            changed();
-            Toast(state.paused ? "PC paused · Yellow to resume" : "PC control enabled");
+function visibility(){
+    state.visible=!document.hidden;
+    state.focused=document.hasFocus();
+    clearTimeout(blurTimer);
+    if (!state.visible || !state.focused) {
+        reset();
+        if (mode()==="home") blurTimer=setTimeout(()=>end(),1500);
+        if (mode()!=="connecting" && mode()!=="home" && mode()!=="closed"){
+            pad.hidden=true;cursor(false);flush();
+            blurTimer=setTimeout(()=>end(),1500);
         }
-        return;
+    } else {
+        if (mode()==="pointer") {pad.hidden=false;cursor(true);}
+        beginIfReady();
     }
-    if (e.keyCode === 461) {
-        if (state.paused) return exitOverlay();
-        if (!backTimer && !e.repeat) backTimer = setTimeout(exitOverlay,1000);
-        return;
+}
+document.addEventListener("visibilitychange",visibility);
+window.addEventListener("blur",visibility);
+window.addEventListener("focus",visibility);
+window.addEventListener("pagehide",()=>end());
+keyboard.addEventListener("input",()=>{
+    if (mode()==="keyboard") for(let i=0;i<keyboard.value.length;i++){
+        const c=keyboard.value.charCodeAt(i);
+        push([5,c&255,c>>8]);
     }
-    if (captureKeys(e.keyCode)) SendKey({usC:e.keyCode,bS:true});
+    keyboard.value="";
 });
-document.addEventListener("keyup",function(e){
-    if (e.keyCode === 461) {
-        if (!backTimer) return;
-        clearTimeout(backTimer);
-        backTimer=0;
-        SendKey({usC:461,bS:true});
+keyboard.addEventListener("blur",()=>{if(mode()==="keyboard")pointer();});
+
+document.addEventListener("keydown",e=>{
+    if (mode()==="closed") return;
+    const code=e.keyCode;
+    if (code===405) return end();
+    if (code===461) {
+        e.preventDefault();
+        if (e.repeat || backTimer) return;
+        if (mode()==="home" || mode()==="connecting") return end();
+        backTimer=setTimeout(()=>end(),900);
+        return;
     }
-    if (captureKeys(e.keyCode)) SendKey({usC:e.keyCode,bS:false});
+    if (!panel.hidden) {
+        menuKeys.add(code);
+        if (code>=37 && code<=40) {e.preventDefault();select(selection+(code<=38?-1:1));}
+        if (code===13 && !e.repeat) {e.preventDefault();items[selection][1]();}
+        return;
+    }
+    if (!e.repeat) menuKeys.delete(code);
+    if (menuKeys.has(code) || (mode()==="keyboard" && code!==8)) return;
+    if (captureKeys(code)) {
+        e.preventDefault();
+        key(code,true);
+    }
+});
+document.addEventListener("keyup",e=>{
+    if (e.keyCode===461) {
+        if (!backTimer) return;
+        clearTimeout(backTimer);backTimer=null;
+        if (mode()==="menu") pointer();
+        else if (mode()==="keyboard") {keyboard.blur();if(mode()==="keyboard")pointer();}
+        else actions();
+        return;
+    }
+    if (menuKeys.delete(e.keyCode)) return;
+    if (enabled(state) && captureKeys(e.keyCode)) key(e.keyCode,false);
+});
+pad.addEventListener("mousemove",e=>{
+    if (!enabled(state) || motion?.fresh()) {lastPoint=null;return;}
+    if (lastPoint) move(e.clientX-lastPoint.x,e.clientY-lastPoint.y);
+    lastPoint={x:e.clientX,y:e.clientY};
+});
+pad.addEventListener("mousedown",()=>{
+    if (!enabled(state) || pressed) return;
+    pressed={travel:0,sent:false,timer:setTimeout(()=>{pressed=null;tap(2);},cfg.longClick||1500)};
+});
+document.addEventListener("mouseup",()=>{
+    if (!pressed) return;
+    clearTimeout(pressed.timer);
+    if (pressed.sent) key(1,false);else tap(1);
+    pressed=null;
+});
+pad.addEventListener("wheel",e=>{
+    if (!enabled(state)) return;
+    scrolling+=e.deltaY*0.07*(cfg.scrollSpeed||1);
+    if (!scrollTimer) scrollTimer=setInterval(()=>{
+        if (!enabled(state) || Math.abs(scrolling)<0.3) {
+            clearInterval(scrollTimer);scrollTimer=null;scrolling=0;return;
+        }
+        const dy=Math.sign(scrolling)*Math.max(1,Math.round(Math.abs(scrolling)));
+        push([2,dy&255,(dy>>8)&255]);
+        scrolling*=0.85;
+    },16);
 });
 
-SubscriptionDomEvent();
-SubscriptionGetSensorData();
-subscribe();
-setInterval(flush,1500);
-webOS.service.request("luna://com.webos.service.eim",{
-    method:"getAllInputStatus",parameters:{subscribe:true},
-    onSuccess:function(r){
-        if (!r.devices && r.subscribed) return;
-        state.signal = signal(r.devices,cfg.inputId);
-        noSignal = Array.isArray(r.devices) && r.devices.some(function(d){return d.id === cfg.inputId && d.activate === false;});
-        changed();
-    },
-    onFailure:function(){ noSignal = false; state.signal = false; changed(); Toast("HDMI status unavailable"); }
-});
-webOS.service.request("luna://com.webos.applicationManager",{method:"launch",parameters:{id:cfg.inputAppId}});
+const home=[
+    ["Connect on "+hdmi,()=>connect(false)],
+    ["Wait for "+hdmi+" once",()=>connect(true)]
+];
+if (cfg.allowWake) home.push(["Wake PC",()=>channel("wake",{},{
+    onSuccess:()=>tip("Wake request sent"),onFailure:()=>tip("Wake unavailable")
+})]);
+home.push(["Exit",()=>end()]);
+menu("Couch Remote","Arm the PC with Ctrl + Alt + F9. Choose an option with the arrows and OK.",home);
+deadline(60000);

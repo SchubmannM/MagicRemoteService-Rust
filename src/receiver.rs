@@ -7,7 +7,7 @@ use crate::{
 use rustls::{
     pki_types::{pem::PemObject, CertificateDer, PrivateKeyDer},
     server::WebPkiClientVerifier,
-    RootCertStore, ServerConfig, ServerConnection, StreamOwned,
+    RootCertStore, ServerConfig, ServerConnection,
 };
 use serde_json::Value;
 use std::{
@@ -15,7 +15,7 @@ use std::{
     io::{Read, Write},
     net::{IpAddr, Ipv4Addr, TcpListener, TcpStream},
     sync::Arc,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 // Match webOS Node's conventional TLS groups. ring does not negotiate hybrid post-quantum groups.
@@ -42,12 +42,20 @@ pub fn tls_config(pair: &Value) -> Result<Arc<ServerConfig>> {
     ))
 }
 
+use std::io::ErrorKind;
+use win::guard::{Indicator, Permit, Phase};
+
 #[derive(Default)]
 struct Held(HashMap<u16, Vec<Event>>);
 impl Drop for Held {
     fn drop(&mut self) {
-        for up in self.0.values() {
-            win::input::send(up);
+        self.release();
+    }
+}
+impl Held {
+    fn release(&mut self) {
+        for (_, up) in self.0.drain() {
+            win::input::send(&up);
         }
     }
 }
@@ -57,6 +65,7 @@ fn route(msg: Msg, compiled: &Compiled, held: &mut Held, display: Option<u32>) -
         win::input::send(events);
     };
     match msg {
+        Msg::Visible(false) => held.release(),
         Msg::PositionRelative { dx, dy } => send(&[Event::MoveRelative { dx: dx.into(), dy: dy.into() }]),
         Msg::PositionAbsolute { x, y } => {
             if let Some((x, y)) = win::screens::absolute(display, x.min(1919), y.min(1079)) {
@@ -81,9 +90,9 @@ fn route(msg: Msg, compiled: &Compiled, held: &mut Held, display: Option<u32>) -
                     held.0.insert(code, vec![]);
                     match actions.first()? {
                         Action::Steam => {
-                            if let Err(err) = win::proc::steam() {
-                                eprintln!("{err}")
-                            }
+                            std::thread::spawn(|| {
+                                let _ = win::proc::steam();
+                            });
                         }
                         Action::Keyboard => return Some(2),
                     }
@@ -95,30 +104,107 @@ fn route(msg: Msg, compiled: &Compiled, held: &mut Held, display: Option<u32>) -
     None
 }
 
-fn session(socket: TcpStream, config: Arc<ServerConfig>, bindings: &Compiled, display: Option<u32>) -> Result<()> {
-    socket.set_nodelay(true)?;
-    socket.set_read_timeout(Some(Duration::from_secs(8)))?;
-    socket.set_write_timeout(Some(Duration::from_secs(4)))?;
-    let mut stream = StreamOwned::new(ServerConnection::new(config)?, socket);
-    let mut held = Held::default();
-    loop {
-        // One length byte, then one input frame. Zero is a keepalive with no input effect.
-        let mut len = [0];
-        stream.read_exact(&mut len)?;
-        if len[0] == 0 {
-            stream.write_all(&[0])?;
-            stream.flush()?;
-            continue;
+/// Decode a length-prefixed byte stream across arbitrary TLS record boundaries.
+/// The first application byte must be the authenticated readiness probe.
+#[derive(Default)]
+struct Decoder {
+    pending: Vec<u8>,
+    ready: bool,
+}
+impl Decoder {
+    fn push(&mut self, b: u8) -> Result<Option<Option<Msg>>> {
+        if self.pending.is_empty() {
+            if b == 0 {
+                self.ready = true;
+                return Ok(Some(None));
+            }
+            if !self.ready || b > 5 {
+                return Err("Invalid frame or missing readiness probe".into());
+            }
         }
-        let mut bytes = [0; 5];
-        let frame = bytes.get_mut(..len[0] as usize).ok_or("Frame too long")?;
-        stream.read_exact(frame)?;
-        let msg = parse(frame).map_err(|_| "Unknown or malformed input")?;
-        if let Some(reply) = route(msg, bindings, &mut held, display) {
-            stream.write_all(&[reply])?;
-            stream.flush()?;
+        self.pending.push(b);
+        if self.pending.len() <= self.pending[0] as usize {
+            return Ok(None);
+        }
+        let msg = parse(&self.pending[1..]).map_err(|_| "Malformed input")?;
+        self.pending.clear();
+        Ok(Some(Some(msg)))
+    }
+}
+
+fn session(
+    mut socket: TcpStream,
+    config: Arc<ServerConfig>,
+    bindings: &Compiled,
+    display: Option<u32>,
+    mut poll: impl FnMut(&mut Permit) -> Result<bool>,
+    mut permit: Permit,
+) -> Result<()> {
+    socket.set_nodelay(true)?;
+    socket.set_nonblocking(true)?;
+    let mut tls = ServerConnection::new(config)?;
+    let mut decoder = Decoder::default();
+    let mut held = Held::default();
+    let mut last_beat = Instant::now();
+    let mut buf = [0; 512];
+    // Bound the work on each iteration so even a stalled or busy TV cannot starve the stop key.
+    while poll(&mut permit)? && last_beat.elapsed() < Duration::from_secs(8) {
+        let mut idle = true;
+        if tls.wants_write() {
+            match tls.write_tls(&mut socket) {
+                Ok(0) => break,
+                Ok(_) => idle = false,
+                Err(e) if e.kind() == ErrorKind::WouldBlock => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
+        if tls.wants_read() {
+            match tls.read_tls(&mut socket) {
+                Ok(0) => break,
+                Ok(_) => {
+                    idle = false;
+                    tls.process_new_packets()?;
+                }
+                Err(e) if e.kind() == ErrorKind::WouldBlock => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
+        match tls.reader().read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                idle = false;
+                for &byte in &buf[..n] {
+                    match decoder.push(byte)? {
+                        Some(None) => {
+                            if permit.phase() == Phase::Verifying {
+                                permit.advance(Phase::Active, Instant::now())?;
+                                if !poll(&mut permit)? {
+                                    return Ok(());
+                                }
+                            }
+                            last_beat = Instant::now();
+                            tls.writer().write_all(&[0])?;
+                        }
+                        Some(Some(msg)) => {
+                            if permit.phase() != Phase::Active || !poll(&mut permit)? {
+                                return Ok(());
+                            }
+                            if let Some(reply) = route(msg, bindings, &mut held, display) {
+                                tls.writer().write_all(&[reply])?;
+                            }
+                        }
+                        None => {}
+                    }
+                }
+            }
+            Err(e) if e.kind() == ErrorKind::WouldBlock => {}
+            Err(e) => return Err(e.into()),
+        }
+        if idle {
+            std::thread::sleep(Duration::from_millis(2))
         }
     }
+    Ok(())
 }
 
 pub fn run(pair: &Value, settings: &Value) -> Result<()> {
@@ -135,18 +221,32 @@ pub fn run(pair: &Value, settings: &Value) -> Result<()> {
     }
     let compiled = Compiled::with_profiles(&keys, &profiles);
     let display = settings["display"].as_u64().map(u32::try_from).transpose()?;
-    let listener = TcpListener::bind((pc, tv::PORT))?;
-    println!("Couch Remote listening on {pc}:{} for {tv} only. Stop with Ctrl+C.", tv::PORT);
-    loop {
-        let (socket, peer) = listener.accept()?;
-        if peer.ip() != IpAddr::V4(tv) {
-            continue;
+    let mut ui = Indicator::open()?;
+    let mut permit = Permit::new(Instant::now());
+    let mut poll = |p: &mut Permit| ui.poll(p, tv);
+    println!("Locked. Ctrl+Alt+F9 authorizes {tv} once for up to 15 minutes. Ctrl+Alt+F10 stops immediately.");
+    while permit.phase() == Phase::Locked {
+        if !poll(&mut permit)? {
+            return Ok(());
         }
-        win::screens::refresh();
-        if let Err(err) = session(socket, tls.clone(), &compiled, display) {
-            eprintln!("Session ended: {err}")
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    let listener = TcpListener::bind((pc, tv::PORT))?;
+    listener.set_nonblocking(true)?;
+    while poll(&mut permit)? {
+        match listener.accept() {
+            Ok((socket, peer)) if peer.ip() == IpAddr::V4(tv) => {
+                drop(listener);
+                permit.advance(Phase::Verifying, Instant::now())?;
+                win::screens::refresh();
+                return session(socket, tls, &compiled, display, poll, permit);
+            }
+            Ok(_) => {}
+            Err(e) if e.kind() == ErrorKind::WouldBlock => std::thread::sleep(Duration::from_millis(10)),
+            Err(e) => return Err(e.into()),
         }
     }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -157,8 +257,7 @@ mod tests {
         tv::pair("10.0.0.1".parse().unwrap(), "10.0.0.2".parse().unwrap(), 2).unwrap()
     }
 
-    // Exchange TLS records entirely in memory. No live socket, desktop input or TV.
-    fn handshake(p: &tv::Pair, identity: Option<&Value>) -> Result<()> {
+    fn client(p: &tv::Pair, identity: Option<&Value>) -> Result<ClientConnection> {
         let mut roots = RootCertStore::empty();
         roots.add(CertificateDer::from_pem_slice(field(&p.service, "ca")?.as_bytes())?)?;
         let builder = ClientConfig::builder_with_provider(provider()).with_safe_default_protocol_versions()?.with_root_certificates(roots);
@@ -170,7 +269,12 @@ mod tests {
         } else {
             builder.with_no_client_auth()
         };
-        let mut client = ClientConnection::new(config.into(), "10.0.0.1".try_into()?)?;
+        Ok(ClientConnection::new(config.into(), "10.0.0.1".try_into()?)?)
+    }
+
+    // Exchange TLS records entirely in memory. No live socket, desktop input or TV.
+    fn handshake(p: &tv::Pair, identity: Option<&Value>) -> Result<()> {
+        let mut client = client(p, identity)?;
         let mut server = ServerConnection::new(tls_config(&p.receiver)?)?;
         for _ in 0..10 {
             let mut buf = Vec::new();
@@ -194,5 +298,62 @@ mod tests {
         assert!(handshake(&p, None).is_err());
         assert!(handshake(&p, Some(&pair().service)).is_err());
         assert!(tls_config(&Value::Null).is_err());
+    }
+
+    #[test]
+    fn polling_loop_stops_even_with_an_open_client() -> Result<()> {
+        // Real loopback TLS, fake authorization, no input bindings or desktop events.
+        let p = pair();
+        let tls = tls_config(&p.receiver)?;
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+        let socket = TcpStream::connect(listener.local_addr()?)?;
+        let (server, _) = listener.accept()?;
+        socket.set_read_timeout(Some(Duration::from_secs(5)))?;
+        let mut stream = rustls::StreamOwned::new(client(&p, Some(&p.service))?, socket);
+        let (stop, signal) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let now = Instant::now();
+            let mut permit = Permit::new(now);
+            permit.advance(Phase::Waiting, now).unwrap();
+            permit.advance(Phase::Verifying, now).unwrap();
+            let mut stopped = false;
+            session(
+                server,
+                tls,
+                &Compiled::new(&Default::default()),
+                None,
+                |p| {
+                    if signal.try_recv().is_ok() {
+                        assert_eq!(p.phase(), Phase::Active);
+                        stopped = true;
+                        return Ok(false);
+                    }
+                    Ok(now.elapsed() < Duration::from_secs(6))
+                },
+                permit,
+            )
+            .unwrap();
+            assert!(stopped);
+        });
+        stream.write_all(&[0])?;
+        stream.flush()?;
+        let mut response = [1];
+        stream.read_exact(&mut response)?;
+        assert_eq!(response, [0]);
+        stop.send(()).unwrap();
+        worker.join().unwrap();
+        Ok(())
+    }
+
+    #[test]
+    fn no_data_before_probe_and_no_partial_input() {
+        let mut d = Decoder::default();
+        assert!(d.push(4).is_err());
+        assert_eq!(d.push(0).unwrap(), Some(None));
+        for b in [4, 4, 13, 0] {
+            assert_eq!(d.push(b).unwrap(), None)
+        }
+        assert_eq!(d.push(1).unwrap(), Some(Some(Msg::Key { code: 13, down: true })));
+        assert!(d.push(6).is_err());
     }
 }

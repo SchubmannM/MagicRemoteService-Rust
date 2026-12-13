@@ -9,24 +9,39 @@ Experimental Windows and webOS fork of [MagicRemoteService-Rust v3.3.1](https://
 - A manually started Windows process runs as the interactive user. It rejects elevation and service accounts. No service, startup task, registry changes, desktop switching, HTTP settings server, discovery listener or automatic firewall changes.
 - An offline packager creates a private IPK for manual homebrew deployment. No TV account, SSH key, CLI import, Developer Mode renewal, root API calls or remote installer.
 - One private PC IPv4 address and one TV peer. Both sides authenticate with per-pair TLS certificates. No open mode or cleartext input protocol. Windows protects its pairing with current-user DPAPI. The temporary CA signing key is discarded after issuance. TLS uses conventional cryptography via ring.
-- The TV service monitors the foreground app on the TV's own loopback SSAP endpoint. It requests READ_RUNNING_APPS, saves the local SSAP client key and registers background activities for HDMI auto-launch. Only the configured HDMI app can enable forwarding. The overlay also requires a matching signal, visibility and focus. Leaving the input or pausing closes the PC connection.
-- No screensaver suppression, audio control, shutdown messages, idle timers, arbitrary command bindings or pairing with a different HDMI input on failure. Wake-on-LAN is opt-in.
+- The receiver starts locked. Its network port stays closed until a local hotkey authorizes one connection. It shows a status strip and countdown. If it cannot register both hotkeys it exits.
+- Launch the TV app manually. No recurring TV activities, automatic relaunch, screensaver suppression, audio changes, PC shutdown command, arbitrary command bindings or automatic wake.
+- **Trust the TV only for the session.** A process with root on the TV can read its credentials and bypass the overlay's checks. While armed, it could connect from the TV and operate your desktop with your user's permissions. Avoid sensitive applications and typing passwords. End a session immediately if anything unexpected happens. The emergency stop cannot undo actions already taken.
 
-## Controls
+## Starting and stopping a session
+
+1. After pairing, choose **Start locked** on Windows. The receiver exits after two minutes if left locked.
+2. On the PC keyboard press **Ctrl+Alt+F9**. The paired TV has 60 seconds to connect and eight seconds to complete verification. The listener closes on accepting that connection.
+3. Open **Couch Remote** on the TV. Select **Connect on HDMI n** to request that input after mutual TLS succeeds. **Wait for HDMI n once** lets you select the input yourself within 45 seconds. Both actions end if verification fails. Just switching HDMI never launches Couch Remote.
+4. **Back** pauses PC input and opens the controls. Press **OK** on the first item to stop and return to TV control. This closes the overlay and leaves the current input selected. Press Back again instead to resume. Leaving the menu open for 45 seconds ends the session.
+5. On the PC, **Ctrl+Alt+F10** stops the receiver even when another app has focus. Ctrl+C in the receiver console also stops it. A Windows session change, disconnect or the 15-minute limit ends authorization. Start and authorize again for another session. Input traffic and additional F9 presses cannot extend it.
+
+## LGMR1 controls
+
+Use the directional pad, OK and a short Back press. The menu works without color or channel keys. [LG's key guide](https://webostv.developer.lge.com/develop/guides/magic-remote) describes limitations across remote models. Long Back can be handled by webOS itself.
 
 | Gesture | Default |
 |---|---|
-| Point, click, hold OK, scroll | Mouse, left click, right click, wheel |
-| Arrows, OK, short Back | Arrows, Enter, Escape |
-| Hold Back for one second | Exit the overlay |
-| Red | Alt+F4, which can close the active program or show the Windows shutdown dialog on the desktop |
-| Green | Open Steam Big Picture through the fixed Steam URI |
-| Yellow | Pause or resume PC input. While paused, Back exits immediately |
-| Blue | Toggle the TV keyboard |
-| Channel up and down | Copy and paste |
-| Home, Settings, Power, Volume | Excluded from the forwarding list. Actual TV handling depends on webOS |
+| Point, click, hold click, scroll | Mouse, left click, right click, wheel |
+| Hold and move | Drag |
+| Arrows, OK in key mode | Arrow keys, Enter |
+| Back, then arrows and OK | Stop, keyboard, Steam Big Picture, Escape, close PC window or resume |
+| Back while typing | Dismiss keyboard and resume pointer |
+| Home, Settings, Power, Volume | Excluded from forwarding. TV handling depends on webOS |
 
-Pausing stops forwarding. It cannot guarantee that every key passes through a webOS overlay. Exit with Back for full TV navigation. Switching away closes the overlay. Returning to the chosen input can launch it again while the TV service is running.
+Close PC window sends Alt+F4, which may discard work or show a shutdown dialog on the desktop. On other remotes that deliver color keys, Red, Green and Blue map to close, Steam and keyboard. Yellow exits. Menu shortcuts for close, Steam and Escape use the configured Red, Green and Back bindings.
+
+## What still needs hardware verification
+
+- The TV service checks the foreground application only during an authenticated session. It tries a local Luna subscription first. If unavailable, it requests only `READ_RUNNING_APPS` over SSAP at `127.0.0.1:3000` on the TV and may save a local SSAP permission key. If both methods fail, control stops. An accessible network port 3001 alone does not establish support. Do not disable certificate checks or grant root to work around a refusal.
+- Forwarding also requires the configured HDMI input, a positive activation report, no explicit signal loss, and a visible, focused overlay. Losing focus suspends input immediately and closes the overlay after 1.5 seconds. Leaving the input ends the session. The service acknowledges batches in order. A lost acknowledgement closes the session. Windows attempts to release held inputs on pause or disconnect.
+- Motion uses LG's [sensor2 API](https://webostv.developer.lge.com/develop/references/magic-remote) with ordinary pointer events as fallback. It requests a faster interval when needed and attempts to restore the previous interval on exit. A crash can prevent restoration. Neither motion behavior nor the on-screen keyboard has been verified on LGMR1 hardware.
+- The package requests owner-only access for both configuration files. Actual file ownership, permissions and overlay behavior depend on the homebrew installer and firmware. If the app or service cannot read its own configuration, stop and check ownership before proceeding.
 
 ## Local build and verification
 
@@ -48,9 +63,9 @@ Tests use generated in-memory identities, simulated TV inputs and a disposable l
 1. Reserve stable private IPv4 addresses for the PC and TV. Use a trusted network. After building, open `CouchRemote.ps1` from the checkout in an ordinary Windows PowerShell session. Choose **Create private TV package** after entering both addresses and the actual PC HDMI port. The CLI equivalent is `MagicRemoteService.exe package <PC-IP> <TV-IP> <HDMI-number>` from the release directory.
 2. Keep `%LOCALAPPDATA%\CouchRemote\CouchRemote.ipk` private. It contains the TV's private key. Transfer it securely using your existing trusted homebrew package management workflow. Use manual IPK installation on the rooted TV. Do not enable Developer Mode or grant this app root access. Delete extra copies of the package after deployment.
 3. If an inbound firewall exception is required, review `Firewall.ps1`. Its explicit Allow action targets the built executable, Private profile, TCP 41230, and only the specified PC and TV. Preview from the repository with `.\Firewall.ps1 -Action Allow -PcAddress <PC-IP> -TvAddress <TV-IP> -WhatIf`. Only firewall administration requires elevation. Decline broad Windows firewall prompts. Check for older broad exceptions separately. The script does not change network categories or remove other rules.
-4. Choose **Start receiver** or run `MagicRemoteService.exe run` from the release directory. Launch **Couch Remote** on the TV once, review any local permission prompt and select the configured HDMI input. Stop the receiver with Ctrl+C in its console. The launcher can be closed independently.
+4. Follow [Starting and stopping a session](#starting-and-stopping-a-session). Only approve an expected TV permission prompt. If upgrading from 4.0, remove the old TV app and check for leftover activities first. Generate a fresh package and use matching versions on both ends.
 
-Pairing again generates new certificates and invalidates the previous TV package. Stop the receiver first. A different PC, TV, HDMI port or address requires a new package. Preserve the private key files only on devices you trust. A compromised TV, a copied package used from the allowed address, or software already running as your Windows user could control that user's desktop. Avoid typing passwords through the remote.
+Pairing again generates new certificates and invalidates the previous TV package. Stop the receiver first. A different PC, TV, HDMI port or address requires a new package. A copied package used from the allowed address can impersonate the TV during an authorization window. Re-pair if the package may have leaked.
 
 ## Local settings
 
@@ -69,11 +84,11 @@ Edit `%LOCALAPPDATA%\CouchRemote\bindings.json` while stopped. Restart to apply 
 
 Run `MagicRemoteService.exe displays` to see display IDs. Optional top-level `display` selects the Windows target for absolute coordinates. The TV uses relative gyro movement for the normal pointer. The [binding defaults](src/bindings.rs) list supported codes.
 
-Optional `cursorSpeed` and `scrollSpeed` range from 0.1 to 5.0. `longClick` is 250–5000 milliseconds. Optional `wakeMac` is the PC network adapter MAC as six colon-separated hex octets. It enables one unencrypted UDP magic packet on entry to the selected input with no signal. These four settings are embedded at packaging time and require a new pairing and manual TV update.
+Optional `cursorSpeed` and `scrollSpeed` range from 0.1 to 5.0. `longClick` is 250–5000 milliseconds. Optional `wakeMac` is the PC network adapter MAC as six colon-separated hex octets. It adds a separate **Wake PC** button to the TV app. Only pressing it sends an unencrypted UDP magic packet. Waking a PC grants no authorization. These four settings are embedded at packaging time and require a new pairing and manual TV update.
 
 ## Removal
 
-Stop the receiver. Remove Couch Remote (`org.mrsremote.couch`) from the TV using your homebrew app manager and check that its CouchRemoteAutoLaunch and CouchRemoteKeepAlive activities are gone. Revoke its SSAP permission in the TV's device settings if available. If you added the narrow firewall rule, remove just that rule with `.\Firewall.ps1 -Action Remove` from an elevated terminal. Remove the per-user CouchRemote data folder and any saved IPKs to discard the credentials. No Windows service needs to be uninstalled.
+Stop the receiver. Remove Couch Remote (`org.mrsremote.couch`) from the TV using your homebrew app manager and check for CouchRemoteAutoLaunch and CouchRemoteKeepAlive only if you previously used 4.0. Version 4.1 creates neither activity. Revoke its SSAP permission in the TV's device settings if available. If you added the narrow firewall rule, remove just that rule with `.\Firewall.ps1 -Action Remove` from an elevated terminal. Remove the per-user CouchRemote data folder and any saved IPKs to discard the credentials. No Windows service needs to be uninstalled.
 
 ## License and attribution
 

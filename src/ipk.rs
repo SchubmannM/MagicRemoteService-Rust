@@ -91,7 +91,18 @@ fn tar_header(path: &str, size: u64, dir: bool, mtime: u64) -> [u8; 512] {
     };
     let put = |h: &mut [u8; 512], at: usize, len: usize, v: &[u8]| h[at..at + v.len().min(len)].copy_from_slice(&v[..v.len().min(len)]);
     put(&mut h, 0, 100, name.as_bytes());
-    put(&mut h, 100, 8, if dir { b"0000755\0" } else { b"0000644\0" });
+    put(
+        &mut h,
+        100,
+        8,
+        if dir {
+            b"0000755\0"
+        } else if path.ends_with("/config.json") {
+            b"0000600\0"
+        } else {
+            b"0000644\0"
+        },
+    );
     put(&mut h, 108, 8, b"0000000\0");
     put(&mut h, 116, 8, b"0000000\0");
     put(&mut h, 124, 12, format!("{size:011o}\0").as_bytes());
@@ -108,6 +119,13 @@ fn tar_header(path: &str, size: u64, dir: bool, mtime: u64) -> [u8; 512] {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn pairing_material_is_owner_only() {
+        for dir in ["applications", "services"] {
+            let h = super::tar_header(&format!("usr/palm/{dir}/example/config.json"), 0, false, 0);
+            assert_eq!(&h[100..108], b"0000600\0");
+        }
+    }
     use super::*;
     use flate2::read::GzDecoder;
     use std::io::Read;

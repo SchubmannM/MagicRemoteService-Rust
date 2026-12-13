@@ -1,307 +1,109 @@
 "use strict";
-var Service = require("webos-service");
-var Fs = require("fs");
-var cfg = JSON.parse(Fs.readFileSync("./config.json", "utf8"));
-var strAppId = cfg.appId;
-var serService = new Service(strAppId + ".service");
-var bridge = require("./bridge")(serService, cfg, require("tls"));
-setInterval(bridge.tick, 2000);
-function LogIfDebug() {}
-function ConsoleLog() {}
-function ConsoleError(label) { console.warn(label); }
-function reportError(label) { console.warn(label); }
 
-// The only WebSocket is local to the TV for foreground app notifications.
-	serService.activityManager.create("CouchRemoteKeepAlive");
+const Service = require("webos-service");
+const fs = require("fs");
+const http = require("http");
+const Crypto = require("crypto");
+const cfg = JSON.parse(fs.readFileSync("./config.json", "utf8"));
+const service = new Service(cfg.appId + ".service");
 
-	// Heartbeat: re-create keep-alive activity every 60s to prevent
-	// webOS from killing the service due to inactivity (webOS 25 fix)
-	setInterval(function() {
-		serService.activityManager.create("CouchRemoteKeepAlive");
-	}, 60000);
-	var metLaunch = serService.register("launch");
-	metLaunch.on("request", function(mMessage) {
-		try {
-			LogIfDebug("Auto launch callback");
-			switch(mMessage.activity.completed) {
-				case true:
-					ConsoleLog("Auto launch create callback");
-					CreateAutoLaunch();
-					break;
-				default:
-					ConsoleLog("Auto launch adopt callback");
-					break;
-			}
-			mMessage.respond({
-				returnValue: true
-			});
-		} catch(eError) {
-			mMessage.respond({
-				errorCode: "1",
-				errorText: eError.message,
-				returnValue: false
-			});
-		}
-	});
+// Prefer the OS subscription if allowed. Some TVs allow only the local SSAP API.
+// The fallback never leaves loopback, and its socket is owned by this one session.
+function monitor(onApp, onFailure) {
+    let closed = false, fallback = false, local, cancelSocket;
+    let timer = setTimeout(useSSAP, 2000);
+    function useSSAP() {
+        if (closed || fallback) return;
+        fallback = true;
+        clearTimeout(timer);
+        try {
+            if (local) local.cancel();
+            cancelSocket = ssap(onApp, onFailure);
+        } catch (_) { onFailure("TV foreground permission unavailable"); }
+    }
+    try {
+        local = service.subscribe("luna://com.webos.applicationManager/getForegroundAppInfo", {subscribe:true});
+        local.on("response", function(m) {
+            if (closed || fallback) return;
+            const p = m.payload || {};
+            if (!p.returnValue || p.subscribed===false) {
+                if (!timer) return onFailure("TV foreground subscription lost");
+                return useSSAP();
+            }
+            if (typeof p.appId === "string") {
+                clearTimeout(timer);
+                timer=null;
+                onApp(p.appId);
+            }
+        });
+    } catch (_) { useSSAP(); }
+    return function() {
+        closed = true;
+        clearTimeout(timer);
+        if (local && !fallback) local.cancel();
+        if (cancelSocket) cancelSocket();
+    };
+}
 
-	function CreateAutoLaunch() {
-		serService.call("luna://com.palm.activitymanager/create", {
-			activity: {
-				name: "CouchRemoteAutoLaunch",
-				description: "Couch Remote auto launch",
-				type: {
-					foreground: true,
-					persist: true,
-					explicit: true
-				}, schedule: {
-					precise: true,
-					interval: "00d00h00m05s"
-				}, callback: {
-					method: "luna://" + strAppId + ".service/launch"
-				}
-			},
-			start: true,
-			replace : true
-		}, function(mMessage) {
-			try {
-				if(mMessage.payload.returnValue) {
-					ConsoleLog("Create auto launch");
-					AdoptAutoLaunch();
-				} else {
-					reportError("Create auto launch response error [", mMessage.payload.errorText, "]");
-				}
-			} catch(eError) {
-				reportError("Create auto launch response error [", eError, "]");
-			}
-		});
-	}
-	var subAutoLaunch = null;
-	function AdoptAutoLaunch(){
-		subAutoLaunch = serService.subscribe("luna://com.palm.activitymanager/adopt", {
-			activityName: "CouchRemoteAutoLaunch",
-			wait: true,
-			subscribe: true,
-			detailedEvents: true //WebOS 3
-		});
-		subAutoLaunch.on("response", function(mMessage) {
-			try {
-				if(mMessage.payload.returnValue) {
-					switch(mMessage.payload.event) {
-						case undefined:
-							ConsoleLog("Subscribe auto launch");
-							break;
-						case "start":
-							ConsoleLog("Subscribe auto launch start");
-							serService.call("luna://com.palm.activitymanager/complete", {
-								activityId: mMessage.payload.activityId
-							});
-							break;
-						case "complete":
-							ConsoleLog("Subscribe auto launch complete");
-							CreateAutoLaunch();
-							break;
-						default:
-							ConsoleLog("Subscribe auto launch ", mMessage.payload.event);
-							break;
-					}
-				} else {
-					switch(mMessage.payload.errorCode) {
-						case 2:
-							CreateAutoLaunch();
-							break;
-						default:
-							reportError("Subscribe auto launch response error [", mMessage.payload.errorText, "]");
-							break;
-					}
-				}
-			} catch(eError) {
-				reportError("Subscribe auto launch response error [", eError, "]");
-			}
-		});
-	}
-	if(subAutoLaunch === null) {
-		AdoptAutoLaunch();
-	}
+function ssap(onApp, fail) {
+    const key = Crypto.randomBytes(16).toString("base64");
+    const accept = Crypto.createHash("sha1").update(key+"258EAFA5-E914-47DA-95CA-C5AB0DC85B11").digest("base64");
+    let socket, closed = false, pending = Buffer.alloc(0);
+    const req = http.request({
+        host:"127.0.0.1", port:3000, agent:false,
+        headers:{Connection:"Upgrade",Upgrade:"websocket",Origin:"file://",
+            "Sec-WebSocket-Version":13,"Sec-WebSocket-Key":key}
+    });
+    function failed() { if (!closed) fail("TV foreground permission unavailable"); }
+    req.on("error",failed);
+    req.on("response",r=>{ r.resume(); failed(); });
+    req.on("upgrade",function(res,s,head){
+        if (closed) return s.destroy();
+        socket = s;
+        s.on("error",failed);
+        s.on("close",failed);
+        if (res.headers["sec-websocket-accept"] !== accept) return failed();
+        function send(value) {
+            s.write(FrameData(JSON.stringify(value),true,false,false,false,1));
+        }
+        function receive(chunk){
+            if (closed) return;
+            if (pending.length + chunk.length > 65536) return failed();
+            try {
+                pending = UnframeData(Buffer.concat([pending,chunk]), function(frame,fin,r1,r2,r3,op,mask,data){
+                    if (closed) return;
+                    if (!fin || mask || r1 || r2 || r3 || op===8) return failed();
+                    if (op===9) return s.write(FrameData(data,true,false,false,false,10));
+                    if (op!==1) return;
+                    const msg=JSON.parse(data.toString("utf8"));
+                    if (msg.type==="hello") {
+                        const payload={pairingType:"PROMPT",manifest:{permissions:["READ_RUNNING_APPS"]}};
+                        if (fs.existsSync("./SsapClientKey")) payload["client-key"]=fs.readFileSync("./SsapClientKey","utf8");
+                        send({type:"register",id:2,payload});
+                    } else if (msg.type==="registered") {
+                        const saved=msg.payload["client-key"];
+                        if (saved) {
+                            try { fs.writeFileSync("./SsapClientKey",saved,{mode:0o600}); }
+                            catch (_) { console.warn("Local TV permission may need renewal next session"); }
+                        }
+                        send({type:"subscribe",id:3,uri:"ssap://com.webos.applicationManager/getForegroundAppInfo",payload:{}});
+                    } else if (msg.type==="response" && String(msg.id)==="3") {
+                        if (msg.payload.subscribed===false || typeof msg.payload.appId!=="string") return failed();
+                        onApp(msg.payload.appId);
+                    } else if (msg.type==="error") failed();
+                });
+            } catch (_) { failed(); }
+        }
+        s.on("data",receive);
+        send({type:"hello",id:1,payload:{deviceType:"tv",deviceOS:"webOS",appId:cfg.appId,appName:"Couch Remote"}});
+        if (head.length) receive(head);
+    });
+    req.end();
+    return function(){closed=true;req.destroy();if(socket)socket.destroy();};
+}
 
-	var Http = require("http");
-	var Crypto = require("crypto");
-
-
-	var strSsapClientKey = null;
-	var uiSsapId = 1;
-	var iSsapReconnectTimeout = 0;
-	Fs.readFile("./SsapClientKey", { encoding: "utf8" }, function(eError, strData){
-		if(eError) {
-			ConsoleError("readFile error [", eError, "]");
-		} else {
-			strSsapClientKey = strData;
-		}
-		SsapLaunch();
-	});
-
-	// Tries the SSAP connection again in 5 s. Used after every way it can fail: refused (the TV's
-	// SSAP server isn't up yet around standby or power-on), answered without an upgrade, or closed.
-	function SsapRetry() {
-		if(iSsapReconnectTimeout) clearTimeout(iSsapReconnectTimeout);
-		iSsapReconnectTimeout = setTimeout(function() {
-			iSsapReconnectTimeout = 0;
-			SsapLaunch();
-		}, 5000);
-	}
-
-	function SsapLaunch() {
-		var strSsapWebSocketClientKey = Crypto.randomBytes(16).toString("base64");
-		var haSsapWebSocketShaSum = Crypto.createHash("sha1");
-		haSsapWebSocketShaSum.update(strSsapWebSocketClientKey + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11");
-
-		var hrSsap = Http.request({
-			host: "127.0.0.1",
-			port: 3000,
-			headers: {
-				Connection: "Upgrade",
-				Upgrade: "websocket",
-				// Since firmware 43.21.94 (webOS 11.2, Oct 2026) the TV closes SSAP
-				// sockets without an accepted Origin (1008 "invalid origin").
-				Origin: "file://",
-				"Sec-WebSocket-Version": 13,
-				"Sec-WebSocket-Key": strSsapWebSocketClientKey
-			}
-		});
-		hrSsap.end();
-		// Without these, a refused connection is an unhandled 'error' that ends the service
-		hrSsap.on("error", function(eError) {
-			LogIfDebug("Ssap request error", eError.message);
-			SsapRetry();
-		});
-		hrSsap.on("response", function(imSsap) {
-			LogIfDebug("Ssap upgrade refused", imSsap.statusCode);
-			imSsap.resume();
-			SsapRetry();
-		});
-		hrSsap.on("upgrade", function(hsrSsap, socSsap, hSsap) {
-			if(hsrSsap.headers["sec-websocket-accept"] !== haSsapWebSocketShaSum.digest("base64")) {
-				SsapRetry();
-				socSsap.end();
-			} else {
-				socSsap.setTimeout(0);
-				socSsap.setNoDelay(true);
-				socSsap.on("error", function(eError) {
-					// 'close' follows and reconnects
-					LogIfDebug("Ssap socket error", eError.message);
-				});
-				socSsap.on("close", function() {
-					bridge.foreground(null);
-					SsapRetry();
-				});
-				// A frame can arrive split across data events: keep its start until the rest comes
-				var bufPending = Buffer.alloc(0);
-				socSsap.on("data", function(bufStream) {
-					try{
-						bufPending = UnframeData(Buffer.concat([bufPending, bufStream]), function(bufFrame, bFin, bRsv1, bRsv2, bRsv3, ucOpcode, bufMask, bufData) {
-							if(!bFin) {
-								reportError("Ssap unable to process split frame", bufFrame);
-							} else {
-								switch(ucOpcode) {
-									case 0x0: //Continuation
-										reportError("Ssap unable to process split frame", bufFrame);
-										break;
-									case 0x1: //Text
-										if(bufMask !== undefined) {
-											Unmask(bufMask, bufData);
-										}
-										var mMessage = JSON.parse(bufData.toString("utf8"));
-										LogIfDebug("Ssap data text", mMessage);
-										switch(mMessage.type) {
-											case "hello":
-												socSsap.write(FrameData(JSON.stringify({
-													type: "register",
-													id: uiSsapId++,
-													payload: strSsapClientKey === null ? {
-														pairingType: "PROMPT",
-														manifest: {
-															permissions: [
-																"READ_RUNNING_APPS"
-															]
-														}
-													} : {
-														pairingType: "PROMPT",
-														manifest: {
-															permissions: [
-																"READ_RUNNING_APPS"
-															]
-														},
-														"client-key": strSsapClientKey
-													}
-												}), true, false, false, false, 0x1), "binary");
-												break;
-											case "registered":
-												strSsapClientKey = mMessage.payload["client-key"];
-												Fs.writeFile("./SsapClientKey", strSsapClientKey, { encoding: "utf8" }, function(eError) {
-													if(eError) {
-														ConsoleError("writeFile error [", eError, "]");
-													}
-												});
-												socSsap.write(FrameData(JSON.stringify({
-													type: "subscribe",
-													uri: "ssap://com.webos.applicationManager/getForegroundAppInfo",
-													id: uiSsapId++,
-													payload: {}
-												}), true, false, false, false, 0x1), "binary");
-												break;
-											case "error":
-												bridge.foreground(null);
-												break;
-											case "response":
-												bridge.foreground(mMessage.payload.appId);
-												break;
-										}
-										break;
-									case 0x2: //Binary
-										reportError("Ssap unable to process binary frame", bufFrame);
-										break;
-									case 0x8: //Close
-										socSsap.destroy();
-										break;
-									case 0x9: //Ping
-										LogIfDebug("Ssap data Ping", bufFrame);
-										if(bufMask !== undefined) {
-											Unmask(bufMask, bufData);
-										}
-										socSsap.write(FrameData(bufData, true, false, false, false, 0xA), "binary");
-										break;
-									case 0xA: //Pong
-										reportError("Ssap unable to process pong frame", bufFrame);
-										break;
-									default:
-										reportError("Ssap unprocessed message", bufFrame);
-										break;
-								}
-							}
-						});
-					} catch(eError) {
-						bufPending = Buffer.alloc(0);
-						socSsap.destroy();
-					}
-				});
-				try {
-					socSsap.write(FrameData(JSON.stringify({
-						type: "hello",
-						id: uiSsapId++,
-						payload: {
-							deviceType: "tv",
-							deviceOS: "webOS",
-							appId: strAppId,
-							appName: "Couch Remote"
-						}
-					}), true, false, false, false, 0x1), "binary");
-				} catch(eError) {
-					reportError("Ssap open error [", eError, "]");
-				}
-				LogIfDebug("Ssap open");
-			}
-		});
-	}
-
+// No activities, launch timer, automatic reconnect, or foreground observer at startup.
+require("./bridge")(service, cfg, require("tls"), monitor);
 	// Decodes the complete frames at the start of bufStream and returns what is left: the start of
 	// a frame whose rest comes with the next 'data' event.
 	function UnframeData(bufStream, fCallback) {

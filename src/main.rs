@@ -31,7 +31,7 @@ fn dpapi(input: &mut [u8], protect: bool) -> Result<Vec<u8>> {
 fn main() -> Result<()> {
     let args: Vec<_> = env::args().skip(1).collect();
     if args.is_empty() || args[0] == "--help" {
-        println!("Couch Remote\n  package <PC-IP> <TV-IP> <HDMI 1-4>  Generate a new pairing and private TV IPK offline\n  run                                Start the paired receiver until Ctrl+C\n  displays                           List Windows displays");
+        println!("Couch Remote\n  package <PC-IP> <TV-IP> <HDMI 1-4>  Generate a new pairing and private TV IPK offline\n  run                                Start locked. Ctrl+Alt+F9 arms once, Ctrl+Alt+F10 stops\n  displays                           List Windows displays");
         return Ok(());
     }
     win::proc::require_standard_user()?;
@@ -107,6 +107,7 @@ fn tune(pair: &mut tv::Pair, settings: &Value) -> Result<()> {
             return Err("Expected six colon-separated MAC octets".into());
         }
         pair.service["wakeMac"] = mac.clone();
+        pair.app["allowWake"] = json!(true);
     }
     Ok(())
 }
@@ -119,9 +120,11 @@ mod tests {
         let mut p = tv::pair("10.0.0.1".parse().unwrap(), "10.0.0.2".parse().unwrap(), 2).unwrap();
         tune(&mut p, &json!({})).unwrap();
         assert!(p.service.get("wakeMac").is_none());
+        assert!(p.app.get("allowWake").is_none());
         assert!(tune(&mut p, &json!({"longClick":0})).is_err());
         assert!(tune(&mut p, &json!({"wakeMac":"invalid"})).is_err());
         tune(&mut p, &json!({"wakeMac":"02:00:00:00:00:01","cursorSpeed":2.0})).unwrap();
         assert_eq!(p.app["cursorSpeed"], 2.0);
+        assert_eq!(p.app["allowWake"], true);
     }
 }

@@ -1,147 +1,37 @@
-<!DOCTYPE html>
-<html>
-
+<!doctype html>
+<html lang="en">
 <head>
-	<title>Couch Remote</title>
-	<style type="text/css">
-		@font-face {
-			font-family: Sandstone;
-			src: url("MuseoSans-Medium.ttf");
-		}
-		* {
-			font-family: Sandstone, -apple-system, system-ui, sans-serif;
-			text-overflow: ellipsis;
-		}
-
-		body {
-			margin:0;
-			padding:0;
-		}
-
-		.screen {
-			position: fixed;
-			pointer-events: none;
-
-			height: 100%;
-			width: 100%;
-		}
-
-		div.flex {
-			display: -webkit-flex;
-			display: flex;
-			-webkit-flex-flow: row wrap;
-			flex-flow: row wrap;
-			/*gap: 1rem; chrome < 84*/
-		}
-		div.justify-flex-start {
-			-webkit-justify-content: start;
-			justify-content: start;
-		}
-		div.justify-center {
-			-webkit-justify-content: center;
-			justify-content: center;
-		}
-		div.justify-flex-end {
-			-webkit-justify-content: flex-end;
-			justify-content: flex-end;
-		}
-		div.align-flex-start {
-			-webkit-align-items: flex-start;
-			align-items: flex-start;
-		}
-		div.align-center {
-			-webkit-align-items: center;
-			align-items: center;
-		}
-		div.align-flex-end {
-			-webkit-align-items: flex-end;
-			align-items: flex-end;
-		}
-
-		div.window {
-			margin: 1.5rem;
-			pointer-events: auto;
-			border-radius: .5rem;
-			background: #575E66;
-			color: #E6E6E6;
-		}
-		/* Toasts only inform: a click under one must still reach the PC */
-		div.window.toast {
-			pointer-events: none;
-		}
-		div.title {
-			margin: 1.5rem;
-			font-weight: bold;
-			font-size: 3rem;
-		}
-		div.message {
-			margin: 1.5rem;
-			font-size: 1.5rem;
-		}
-		div.button {
-			margin: 1.5rem 0.5rem 0.5rem 1.5rem; /*gap: 1rem; chrome < 84*/
-		}
-		div.button button {
-			margin: 0 1rem 1rem 0; /*gap: 1rem; chrome < 84*/
-			padding: 1rem;
-			min-width: 15rem;
-			max-width: 50%;
-			font-size: 1.5rem;
-		}
-
-		#title{
-			-webkit-transform: translateY(-100%);
-			transform: translateY(-100%);
-			color: #E6E6E6;
-		}
-		#keyboard {
-			opacity: 0;
-		}
-		#video {
-			pointer-events: auto;
-			height: 100%;
-			width: 100%;
-		}
-		#uncaught {
-			white-space: pre-wrap;
-			color: #E6E6E6;
-		}
-		div.dialog {
-			min-width: 30%;
-			max-width: 50%;
-		}
-		div.toast {
-			min-width: 30%;
-			max-width: 80%;
-		}
-	</style>
+<meta charset="utf-8">
+<title>Couch Remote</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;font:28px system-ui,sans-serif;color:#f1f8ff;background:transparent;overflow:hidden}
+[hidden]{display:none!important}
+#pad{position:fixed;inset:0}
+#panel{position:fixed;left:5vw;top:50%;transform:translateY(-50%);width:34vw;min-width:510px;
+  padding:34px;background:rgba(13,25,40,.97);border-radius:24px;box-shadow:0 12px 40px #0005}
+#label{font-weight:bold;font-size:21px;color:#8ee4cf;letter-spacing:3px}
+h1{font-size:38px;margin:12px 0}
+p{font-size:24px;color:#c5d5e5;margin:10px 0 22px;line-height:1.35}
+button{color:inherit;background:#20354b;border:0;border-radius:12px;display:block;
+  width:100%;margin-top:10px;padding:13px 20px;text-align:left;font:inherit}
+button.selected,button:hover{background:#a4efda;color:#081d20}
+#keyboard{position:fixed;opacity:0;width:1px;height:1px;pointer-events:none}
+#tip{position:fixed;bottom:6%;left:50%;transform:translateX(-50%);padding:16px 30px;background:#112235ee;border-radius:20px;pointer-events:none}
+</style>
 </head>
-
 <body>
-	<div class="screen flex justify-center">
-		<h1 id="title">Couch Remote</h1>
-	</div>
-	<div class="screen">
-		<input id="keyboard" type="text" />
-	</div>
-	<div class="screen">
-		<video id="video" autoplay></video>
-	</div>
-	<div class="screen">
-		<div id="uncaught"></div>
-	</div>
-
-	<script type="text/javascript">
-		window.addEventListener("error", function(oEvent) {
-			var el = document.getElementById("uncaught");
-			el.innerText += "\n" + oEvent.message + "\nSource : " + oEvent.filename + "\nLine : " + oEvent.lineno + "\nColumn : " + oEvent.colno + "\nError  : " + oEvent.error;
-			if(el.innerText.length > 10000) el.innerText = el.innerText.substring(el.innerText.length - 5000);
-		});
-	</script>
-	<script type="text/javascript" src="webOSTVjs-1.2.12/webOSTV.js" charset="utf-8"></script>
-	<script type="text/javascript" src="webOSTVjs-1.2.12/webOSTV-dev.js" charset="utf-8"></script>
-	<script type="text/javascript" src="controls.js"></script>
-	<script type="text/javascript" src="main.js" charset="utf-8"></script>
+<div id="pad" hidden></div>
+<input id="keyboard" type="text" autocomplete="off" autocorrect="off" spellcheck="false" tabindex="-1">
+<section id="panel" hidden>
+    <div id="label">COUCH REMOTE</div>
+    <h1 id="heading"></h1>
+    <p id="description"></p>
+    <div id="choices"></div>
+</section>
+<div id="tip" hidden></div>
+<script src="webOSTVjs-1.2.12/webOSTV.js"></script>
+<script src="controls.js"></script>
+<script src="main.js"></script>
 </body>
-
 </html>

@@ -1,3 +1,4 @@
+pub mod guard;
 pub mod input;
 pub mod proc;
 pub mod screens;
