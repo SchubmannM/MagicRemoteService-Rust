@@ -31,7 +31,7 @@ fn dpapi(input: &mut [u8], protect: bool) -> Result<Vec<u8>> {
 fn main() -> Result<()> {
     let args: Vec<_> = env::args().skip(1).collect();
     if args.is_empty() || args[0] == "--help" {
-        println!("Couch Remote\n  package <PC-IP> <TV-IP> <HDMI 1-4>  Generate a new pairing and private TV IPK offline\n  run                                Start locked. Ctrl+Alt+F9 arms once, Ctrl+Alt+F10 stops\n  displays                           List Windows displays");
+        println!("Couch Remote\n  package <PC-IP> <TV-IP> <HDMI 1-4>  Generate a new pairing and private TV IPK offline\n  run                                Start locked. Ctrl+Alt+F9 arms once, Ctrl+Alt+F10 stops\n  run-auto                           Listen when the local PC is unlocked. Ctrl+Alt+F10 stops\n  displays                           List Windows displays");
         return Ok(());
     }
     win::proc::require_standard_user()?;
@@ -82,11 +82,11 @@ fn main() -> Result<()> {
                 path.display()
             );
         }
-        [cmd] if cmd == "run" => {
+        [cmd] if cmd == "run" || cmd == "run-auto" => {
             let mut bytes = fs::read(state).map_err(|_| "No local pairing. Use package first.")?;
             let pair: Value = serde_json::from_slice(&dpapi(&mut bytes, false)?)?;
             let settings: Value = serde_json::from_slice(&fs::read(file)?)?;
-            receiver::run(&pair, &settings)?;
+            receiver::run(&pair, &settings, cmd == "run-auto")?;
         }
         _ => return Err("Unknown arguments. See --help".into()),
     }

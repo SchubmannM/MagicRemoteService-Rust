@@ -1,4 +1,4 @@
-//! One-shot local authorization. All windows and hotkeys belong to the monitoring thread.
+//! Manual authorization or unattended reception on an unlocked local console. All windows and hotkeys belong to the monitoring thread.
 use crate::{
     win::{last_error, wide},
     Result,
@@ -44,17 +44,21 @@ impl Phase {
 /// A monotonic deadline for each stage. Neither traffic nor pressing Arm again can extend it.
 pub struct Permit {
     phase: Phase,
-    until: Instant,
+    until: Option<Instant>,
+    automatic: bool,
 }
 impl Permit {
     pub fn new(now: Instant) -> Self {
-        Self { phase: Phase::Locked, until: now + Phase::Locked.limit() }
+        Self { phase: Phase::Locked, until: Some(now + Phase::Locked.limit()), automatic: false }
+    }
+    pub fn automatic() -> Self {
+        Self { phase: Phase::Waiting, until: None, automatic: true }
     }
     pub fn phase(&self) -> Phase {
         self.phase
     }
     pub fn remaining(&self, now: Instant) -> Duration {
-        self.until.saturating_duration_since(now)
+        self.until.map_or(Duration::MAX, |until| until.saturating_duration_since(now))
     }
     pub fn advance(&mut self, next: Phase, now: Instant) -> Result<()> {
         if self.remaining(now).is_zero()
@@ -63,17 +67,58 @@ impl Permit {
             return Err("Authorization expired or out of sequence".into());
         }
         self.phase = next;
-        self.until = now + next.limit();
+        self.until = (!self.automatic || next == Phase::Verifying).then(|| now + next.limit());
         Ok(())
+    }
+}
+
+fn is_console_unlocked(session: u32, state: WTS_CONNECTSTATE_CLASS, flags: i32, console: u32) -> bool {
+    console != u32::MAX && session == console && state == WTSActive && flags == WTS_SESSIONSTATE_UNLOCK as i32
+}
+
+// Query the local session on entry and periodically. Notifications also invalidate
+// the current socket immediately, even when lock and unlock arrive together.
+pub fn local_unlocked() -> bool {
+    unsafe {
+        let mut buf = null_mut();
+        let mut len = 0;
+        if WTSQuerySessionInformationW(WTS_CURRENT_SERVER_HANDLE, WTS_CURRENT_SESSION, WTSSessionInfoEx, &mut buf, &mut len) == 0 || buf.is_null() {
+            return false;
+        }
+        let ok = if len as usize >= std::mem::size_of::<WTSINFOEXW>() {
+            let info = &*buf.cast::<WTSINFOEXW>();
+            info.Level == 1 && {
+                let s = &info.Data.WTSInfoExLevel1;
+                is_console_unlocked(s.SessionId, s.SessionState, s.SessionFlags, WTSGetActiveConsoleSessionId())
+            }
+        } else {
+            false
+        };
+        WTSFreeMemory(buf.cast());
+        ok
     }
 }
 
 pub struct Indicator {
     hwnd: HWND,
     title: String,
+    stopped: bool,
+    next_check: Instant,
 }
 impl Indicator {
-    pub fn open() -> Result<Self> {
+    pub fn stopped(&self) -> bool {
+        self.stopped
+    }
+    pub fn idle(&mut self) {
+        if !self.title.is_empty() {
+            unsafe {
+                ShowWindow(self.hwnd, SW_HIDE);
+            }
+            self.title.clear();
+        }
+        self.next_check = Instant::now();
+    }
+    pub fn open(automatic: bool) -> Result<Self> {
         unsafe {
             // A non-activating, topmost status strip, independent of the app or the TV.
             let hwnd = CreateWindowExW(
@@ -93,34 +138,36 @@ impl Indicator {
             if hwnd.is_null() {
                 return Err(last_error().into());
             }
-            let ui = Self { hwnd, title: String::new() };
+            let ui = Self { hwnd, title: String::new(), stopped: false, next_check: Instant::now() };
             let mods = MOD_CONTROL | MOD_ALT | MOD_NOREPEAT;
-            if RegisterHotKey(hwnd, 1, mods, VK_F9.into()) == 0 || RegisterHotKey(hwnd, 2, mods, VK_F10.into()) == 0 {
-                return Err("Cannot reserve Ctrl+Alt+F9 and Ctrl+Alt+F10. Receiver disabled.".into());
+            if (!automatic && RegisterHotKey(hwnd, 1, mods, VK_F9.into()) == 0) || RegisterHotKey(hwnd, 2, mods, VK_F10.into()) == 0 {
+                return Err("Cannot reserve required receiver hotkey. Receiver disabled.".into());
             }
             if WTSRegisterSessionNotification(hwnd, NOTIFY_FOR_THIS_SESSION) == 0 || SetConsoleCtrlHandler(Some(interrupt), 1) == 0 {
                 return Err(last_error().into());
             }
-            ShowWindow(hwnd, SW_SHOWNOACTIVATE);
             Ok(ui)
         }
     }
 
     pub fn poll(&mut self, permit: &mut Permit, tv: std::net::Ipv4Addr) -> Result<bool> {
         let mut arm = false;
+        let mut changed = false;
         unsafe {
             let mut m: MSG = std::mem::zeroed();
             while PeekMessageW(&mut m, null_mut(), 0, 0, PM_REMOVE) != 0 {
                 match m.message {
                     WM_HOTKEY if m.wParam == 1 => arm = true,
-                    WM_HOTKEY | WM_CLOSE | WM_QUIT | WM_WTSSESSION_CHANGE => return Ok(false),
+                    WM_WTSSESSION_CHANGE => changed = true,
+                    WM_HOTKEY | WM_CLOSE | WM_QUIT => self.stopped = true,
                     _ => {
                         TranslateMessage(&m);
                         DispatchMessageW(&m);
                     }
                 }
             }
-            if INTERRUPT.load(Ordering::Acquire) || IsWindowVisible(self.hwnd) == 0 {
+            self.stopped |= INTERRUPT.load(Ordering::Acquire) || (!self.title.is_empty() && IsWindowVisible(self.hwnd) == 0);
+            if self.stopped || changed {
                 return Ok(false);
             }
         }
@@ -131,17 +178,38 @@ impl Indicator {
         if arm && permit.phase() == Phase::Locked {
             permit.advance(Phase::Waiting, now)?;
         }
-        let seconds = permit.remaining(now).as_secs() + 1;
+        if permit.automatic && now >= self.next_check {
+            if !local_unlocked() {
+                return Ok(false);
+            }
+            self.next_check = now + Duration::from_millis(500);
+        }
+        if permit.automatic && permit.phase() != Phase::Active {
+            return Ok(true);
+        }
         let label = match permit.phase() {
             Phase::Locked => "Locked  |  Ctrl+Alt+F9 to allow once",
             Phase::Waiting => "Armed  |  Open the TV app",
             Phase::Verifying => "Checking TV certificate",
             Phase::Active => "REMOTE ACCESS ACTIVE",
         };
-        let title = format!("{label}   •   {tv}   •   {}:{:02}   •   Ctrl+Alt+F10 stops", seconds / 60, seconds % 60);
+        let title = if permit.automatic {
+            format!("{label}   •   {tv}   •   Ctrl+Alt+F10 stops receiver")
+        } else {
+            let seconds = permit.remaining(now).as_secs() + 1;
+            format!("{label}   •   {tv}   •   {}:{:02}   •   Ctrl+Alt+F10 stops", seconds / 60, seconds % 60)
+        };
         if self.title != title {
             if unsafe { SetWindowTextW(self.hwnd, wide(&title).as_ptr()) } == 0 {
                 return Err(last_error().into());
+            }
+            if self.title.is_empty() {
+                unsafe {
+                    ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
+                }
+                if unsafe { IsWindowVisible(self.hwnd) } == 0 {
+                    return Err("Cannot display receiver status".into());
+                }
             }
             self.title = title;
         }
@@ -163,6 +231,27 @@ impl Drop for Indicator {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn console_must_be_local_active_and_unlocked() {
+        assert!(is_console_unlocked(1, WTSActive, 1, 1));
+        assert!(!is_console_unlocked(1, WTSActive, 0, 1));
+        assert!(!is_console_unlocked(2, WTSActive, 1, 1));
+        assert!(!is_console_unlocked(1, WTSDisconnected, 1, 1));
+        assert!(!is_console_unlocked(1, WTSActive, -1, 1));
+        assert!(!is_console_unlocked(1, WTSActive, 1, u32::MAX));
+    }
+    #[test]
+    fn automatic_still_requires_a_timely_handshake() {
+        let now = Instant::now();
+        let mut p = Permit::automatic();
+        assert!(p.advance(Phase::Active, now).is_err());
+        p.advance(Phase::Verifying, now).unwrap();
+        assert!(p.advance(Phase::Active, now + Duration::from_secs(8)).is_err());
+        let mut fresh = Permit::automatic();
+        fresh.advance(Phase::Verifying, now).unwrap();
+        fresh.advance(Phase::Active, now).unwrap();
+        assert!(!fresh.remaining(now + Duration::from_secs(86400)).is_zero());
+    }
     #[test]
     fn one_shot_and_nonrenewable() {
         let now = Instant::now();

@@ -102,8 +102,9 @@ function ssap(onApp, fail) {
     return function(){closed=true;req.destroy();if(socket)socket.destroy();};
 }
 
-// No activities, launch timer, automatic reconnect, or foreground observer at startup.
-require("./bridge")(service, cfg, require("tls"), monitor);
+// Register handlers only. Enabling the HDMI trigger requires a TV menu action.
+const bridge=require("./bridge")(service, cfg, require("tls"), monitor);
+require("./automatic")(service,cfg,bridge);
 	// Decodes the complete frames at the start of bufStream and returns what is left: the start of
 	// a frame whose rest comes with the next 'data' event.
 	function UnframeData(bufStream, fCallback) {

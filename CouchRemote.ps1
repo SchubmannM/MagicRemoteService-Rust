@@ -1,11 +1,11 @@
-# Optional user interface. Only the two explicit buttons can package or start a receiver.
+# Startup registration and launch require an explicit button press.
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName PresentationFramework
 $exe = Join-Path $PSScriptRoot 'target\release\MagicRemoteService.exe'
 $folder = Join-Path $env:LOCALAPPDATA 'CouchRemote'
 $window = [Windows.Markup.XamlReader]::Parse(@"
 <Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
-        Title="Couch Remote" Width="570" Height="525" MinWidth="530" MinHeight="480"
+        Title="Couch Remote" Width="570" Height="715" MinWidth="530" MinHeight="480"
         WindowStartupLocation="CenterScreen" Background="#111A27" Foreground="#F6FAFF"
         FontFamily="Segoe UI" FontSize="14">
     <Window.Resources>
@@ -41,19 +41,35 @@ $window = [Windows.Markup.XamlReader]::Parse(@"
                                TextWrapping="Wrap" Foreground="#C0CFE3" Margin="0,10,0,0"/>
                 </StackPanel>
             </Border>
+            <TextBlock Text="Automatic HDMI control" FontSize="17" FontWeight="SemiBold" Margin="0,16,0,4"/>
+            <TextBlock Text="The paired TV can control your unlocked PC without asking. Enable automatic HDMI on the TV once. Ctrl+Alt+F10 stops the current receiver."
+                       Foreground="#B4C7DC" TextWrapping="Wrap"/>
+            <StackPanel Orientation="Horizontal" Margin="0,10,0,4">
+                <Button Name="Enable" Content="Enable at sign-in" Margin="0,0,8,0"/>
+                <Button Name="Disable" Content="Remove from startup" Background="#CEDDEE"/>
+            </StackPanel>
+            <TextBlock Name="StartupState" Foreground="#B4C7DC" TextWrapping="Wrap"/>
             <StackPanel Orientation="Horizontal" Margin="0,18,0,10">
-                <Button Name="Run" Content="Start locked" Margin="0,0,10,0"/>
+                <Button Name="Auto" Content="Start automatic" Margin="0,0,10,0"/>
+                <Button Name="Run" Content="Start manual" Margin="0,0,10,0"/>
                 <Button Name="Files" Content="Open local files" Background="#CEDDEE"/>
             </StackPanel>
             <TextBlock Name="Status" TextWrapping="Wrap" Foreground="#B2ECDD"/>
-            <TextBlock Text="Ctrl+Alt+F9 allows one session. Ctrl+Alt+F10 stops it. Press Back on the LG remote for controls."
+            <TextBlock Text="Manual mode only uses Ctrl+Alt+F9. Ctrl+Alt+F10 stops it. Press Back on the LG remote for controls."
                        Foreground="#B4C7DC" Margin="0,12,0,0" TextWrapping="Wrap"/>
         </StackPanel>
     </ScrollViewer>
 </Window>
 "@)
 $status = $window.FindName('Status')
+$startup = Join-Path ([Environment]::GetFolderPath('Startup')) 'Couch Remote HDMI.lnk'
 function Update-CouchRemoteButtons {
+    $paired = (Test-Path -LiteralPath (Join-Path $folder 'pair.dpapi')) -and (Test-Path -LiteralPath $exe)
+    $present = Test-Path -LiteralPath $startup
+    $window.FindName('Enable').IsEnabled = $paired -and !$present
+    $window.FindName('Disable').IsEnabled = $present
+    $window.FindName('Auto').IsEnabled = $paired
+    $window.FindName('StartupState').Text = if ($present) { 'Sign-in shortcut present' } else { 'Sign-in shortcut absent' }
     $window.FindName('Run').IsEnabled = Test-Path -LiteralPath (Join-Path $folder 'pair.dpapi')
     $window.FindName('Files').IsEnabled = Test-Path -LiteralPath $folder
 }
@@ -75,6 +91,40 @@ $window.FindName('Package').Add_Click({
         if ($LASTEXITCODE -ne 0) { throw ($result -join ' ') }
         $status.Text = "Created $folder\CouchRemote.ipk"
         Update-CouchRemoteButtons
+    } catch { $status.Text = $_.Exception.Message }
+})
+$window.FindName('Enable').Add_Click({
+    try {
+        if ([Windows.MessageBox]::Show('Allow the paired TV to control your unlocked desktop at every sign-in without PC approval? This creates a Startup shortcut for your account. Choose Start automatic for this sign-in.',
+                'Enable automatic HDMI','YesNo','Warning','No') -ne 'Yes') { return }
+        if (Test-Path -LiteralPath $startup) { throw 'A shortcut already exists at that location.' }
+        $link = (New-Object -ComObject WScript.Shell).CreateShortcut($startup)
+        $link.TargetPath = $exe
+        $link.WorkingDirectory = Split-Path -Parent $exe
+        $link.Arguments = 'run-auto'
+        $link.WindowStyle = 7
+        $link.Description = 'Couch Remote HDMI receiver'
+        $link.Save()
+        Update-CouchRemoteButtons
+        $status.Text = 'Enabled for future sign-ins. Select Start automatic to run now.'
+    } catch { $status.Text = $_.Exception.Message }
+})
+$window.FindName('Disable').Add_Click({
+    try {
+        $link = (New-Object -ComObject WScript.Shell).CreateShortcut($startup)
+        if ($link.Arguments -ne 'run-auto' -or $link.Description -ne 'Couch Remote HDMI receiver' -or
+                (Split-Path -Leaf $link.TargetPath) -ne 'MagicRemoteService.exe') {
+            throw 'Unexpected shortcut. Left unchanged.'
+        }
+        Remove-Item -LiteralPath $startup -ErrorAction Stop
+        Update-CouchRemoteButtons
+        $status.Text = 'Sign-in shortcut removed. Ctrl+Alt+F10 stops any current receiver.'
+    } catch { $status.Text = $_.Exception.Message }
+})
+$window.FindName('Auto').Add_Click({
+    try {
+        Start-Process -FilePath $exe -ArgumentList 'run-auto' -WindowStyle Minimized
+        $status.Text = 'Automatic start requested. Ctrl+Alt+F10 stops this receiver.'
     } catch { $status.Text = $_.Exception.Message }
 })
 $window.FindName('Run').Add_Click({

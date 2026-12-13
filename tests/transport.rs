@@ -8,13 +8,22 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 #[test]
-fn node_bridge_interoperates_with_rustls() {
+fn manual_bridge_interoperates_with_rustls() {
+    exchange("manual");
+}
+
+#[test]
+fn automatic_bridge_claims_authenticated_connection() {
+    exchange("automatic");
+}
+
+fn exchange(mode: &str) {
     let p = tv::pair(Ipv4Addr::new(10, 0, 0, 1), Ipv4Addr::new(10, 0, 0, 2), 2).unwrap();
     let config = receiver::tls_config(&p.receiver).unwrap();
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
     listener.set_nonblocking(true).unwrap();
     let mut child = Command::new("node")
-        .args(["tests/tv/tls-fixture.js", &listener.local_addr().unwrap().port().to_string()])
+        .args(["tests/tv/tls-fixture.js", &listener.local_addr().unwrap().port().to_string(), mode])
         .stdin(Stdio::piped())
         .spawn()
         .expect("Node is required for bridge tests");

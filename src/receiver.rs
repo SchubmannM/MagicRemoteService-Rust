@@ -207,7 +207,7 @@ fn session(
     Ok(())
 }
 
-pub fn run(pair: &Value, settings: &Value) -> Result<()> {
+pub fn run(pair: &Value, settings: &Value, automatic: bool) -> Result<()> {
     win::proc::require_standard_user()?;
     let pc: Ipv4Addr = field(pair, "pc")?.parse()?;
     let tv: Ipv4Addr = field(pair, "tv")?.parse()?;
@@ -221,32 +221,55 @@ pub fn run(pair: &Value, settings: &Value) -> Result<()> {
     }
     let compiled = Compiled::with_profiles(&keys, &profiles);
     let display = settings["display"].as_u64().map(u32::try_from).transpose()?;
-    let mut ui = Indicator::open()?;
-    let mut permit = Permit::new(Instant::now());
-    let mut poll = |p: &mut Permit| ui.poll(p, tv);
-    println!("Locked. Ctrl+Alt+F9 authorizes {tv} once for up to 15 minutes. Ctrl+Alt+F10 stops immediately.");
-    while permit.phase() == Phase::Locked {
-        if !poll(&mut permit)? {
-            return Ok(());
-        }
-        std::thread::sleep(Duration::from_millis(15));
+    let mut ui = Indicator::open(automatic)?;
+    if automatic {
+        println!("Automatic HDMI control for {tv}. Ctrl+Alt+F10 stops the receiver until restarted.");
+    } else {
+        println!("Locked. Ctrl+Alt+F9 authorizes {tv} once for up to 15 minutes. Ctrl+Alt+F10 stops immediately.");
     }
-    let listener = TcpListener::bind((pc, tv::PORT))?;
-    listener.set_nonblocking(true)?;
-    while poll(&mut permit)? {
-        match listener.accept() {
-            Ok((socket, peer)) if peer.ip() == IpAddr::V4(tv) => {
-                drop(listener);
-                permit.advance(Phase::Verifying, Instant::now())?;
-                win::screens::refresh();
-                return session(socket, tls, &compiled, display, poll, permit);
+    loop {
+        ui.idle();
+        let mut permit = if automatic { Permit::automatic() } else { Permit::new(Instant::now()) };
+        let mut poll = |p: &mut Permit| ui.poll(p, tv);
+        let attempt = (|| -> Result<()> {
+            while permit.phase() == Phase::Locked {
+                if !poll(&mut permit)? {
+                    return Ok(());
+                }
+                std::thread::sleep(Duration::from_millis(15));
             }
-            Ok(_) => {}
-            Err(e) if e.kind() == ErrorKind::WouldBlock => std::thread::sleep(Duration::from_millis(10)),
-            Err(e) => return Err(e.into()),
+            if !poll(&mut permit)? {
+                return Ok(());
+            }
+            let listener = TcpListener::bind((pc, tv::PORT))?;
+            listener.set_nonblocking(true)?;
+            while poll(&mut permit)? {
+                match listener.accept() {
+                    Ok((socket, peer)) if peer.ip() == IpAddr::V4(tv) => {
+                        drop(listener);
+                        // Recheck synchronously before accepting an automatic connection.
+                        if automatic && !win::guard::local_unlocked() {
+                            return Ok(());
+                        }
+                        permit.advance(Phase::Verifying, Instant::now())?;
+                        win::screens::refresh();
+                        return session(socket, tls.clone(), &compiled, display, poll, permit);
+                    }
+                    Ok(_) => {}
+                    Err(e) if e.kind() == ErrorKind::WouldBlock => std::thread::sleep(Duration::from_millis(60)),
+                    Err(e) => return Err(e.into()),
+                }
+            }
+            Ok(())
+        })();
+        if !automatic || ui.stopped() {
+            return attempt;
         }
+        ui.idle();
+        // Network may be unavailable at sign-in. Always retry on the paired
+        // interface only. Never retry a session or send input on an old socket.
+        std::thread::sleep(Duration::from_millis(if attempt.is_err() { 500 } else { 200 }));
     }
-    Ok(())
 }
 
 #[cfg(test)]

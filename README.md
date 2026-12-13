@@ -6,18 +6,32 @@ Experimental Windows and webOS fork of [MagicRemoteService-Rust v3.3.1](https://
 
 ## What changed
 
-- A manually started Windows process runs as the interactive user. It rejects elevation and service accounts. No service, startup task, registry changes, desktop switching, HTTP settings server, discovery listener or automatic firewall changes.
+- A Windows process runs as the interactive user, manually or from a per-user sign-in shortcut. It rejects elevation and service accounts. No service, startup task, registry changes, desktop switching, HTTP settings server, discovery listener or automatic firewall changes.
 - An offline packager creates a private IPK for manual homebrew deployment. No TV account, SSH key, CLI import, Developer Mode renewal, root API calls or remote installer.
 - One private PC IPv4 address and one TV peer. Both sides authenticate with per-pair TLS certificates. No open mode or cleartext input protocol. Windows protects its pairing with current-user DPAPI. The temporary CA signing key is discarded after issuance. TLS uses conventional cryptography via ring.
-- The receiver starts locked. Its network port stays closed until a local hotkey authorizes one connection. It shows a status strip and countdown. If it cannot register both hotkeys it exits.
-- Launch the TV app manually. No recurring TV activities, automatic relaunch, screensaver suppression, audio changes, PC shutdown command, arbitrary command bindings or automatic wake.
-- **Trust the TV only for the session.** A process with root on the TV can read its credentials and bypass the overlay's checks. While armed, it could connect from the TV and operate your desktop with your user's permissions. Avoid sensitive applications and typing passwords. End a session immediately if anything unexpected happens. The emergency stop cannot undo actions already taken.
+- No recurring timers to keep the TV service alive, screensaver suppression, audio changes, PC shutdown command, arbitrary command bindings or automatic wake.
 
-## Starting and stopping a session
+## Automatic HDMI control
 
-1. After pairing, choose **Start locked** on Windows. The receiver exits after two minutes if left locked.
+After [pairing and deployment](#later-setup-only-when-ready), configure both ends once. Building, opening the settings panel and creating a package do not register either startup action.
+
+**Decide whether you trust the TV first.** In automatic mode the receiver listens while your Windows session is active, local and unlocked. Software with root access on the TV can read its credentials, bypass the TV-side HDMI checks, and operate your desktop even while you watch something else. Keep the PC locked when unattended. Use manual mode if you want a separate approval on the PC.
+
+1. In `CouchRemote.ps1`, select **Enable at sign-in** and confirm. This creates a [current-user Startup shortcut](https://support.microsoft.com/en-us/windows/configure-startup-applications-in-windows-115a420a-0bff-4a6f-90e0-1934c844e473) to the built executable with `run-auto`. Keep that executable in place. Select **Start automatic** for the current sign-in or to try it without enabling startup.
+2. On the TV, open Couch Remote once and select **Enable automatic HDMI**. It requests a persistent [webOS Activity Manager trigger](https://webostv.developer.lge.com/develop/references/activity-manager) for the next input change. It alternates between entering and leaving the paired HDMI input. It has no scheduled wakeup, boot script or periodic poll.
+3. With the PC signed in and unlocked, switch to the paired HDMI input. The TV authenticates the PC, verifies the foreground input, and only then requests its overlay. A single-use launch ticket ties the overlay to that connection. There is no F9 step or 15-minute cutoff. Switching away closes the connection and releases held inputs. The PC returns to waiting.
+4. **Back → OK** stops the current session until you switch away and back. **Ctrl+Alt+F10** stops the Windows receiver until you start it again or sign in again. Locking Windows drops the connection. The receiver can accept a fresh connection after unlock. If the PC was unavailable or the input was already selected, switch away and back once. There is no continuous retry on the TV.
+5. To revert, select **Disable automatic HDMI** in the TV app, **Remove from startup** in the Windows panel, and **Ctrl+Alt+F10** to exit any running receiver. Removing the shortcut alone affects future sign-ins.
+
+The TV must permit foreground queries, persisted triggers and launching this overlay from a service. Trigger errors stop automatic activation to avoid repeated launches. If the TV refuses these capabilities, use manual mode. Neither sign-in behavior nor TV trigger delivery across standby or reboot has been hardware tested.
+
+## Manual sessions
+
+Leave sign-in and automatic HDMI disabled for this mode.
+
+1. After pairing, choose **Start manual** on Windows. The receiver exits after two minutes if left locked.
 2. On the PC keyboard press **Ctrl+Alt+F9**. The paired TV has 60 seconds to connect and eight seconds to complete verification. The listener closes on accepting that connection.
-3. Open **Couch Remote** on the TV. Select **Connect on HDMI n** to request that input after mutual TLS succeeds. **Wait for HDMI n once** lets you select the input yourself within 45 seconds. Both actions end if verification fails. Just switching HDMI never launches Couch Remote.
+3. Open **Couch Remote** on the TV. Select **Connect on HDMI n** to request that input after mutual TLS succeeds. **Wait for HDMI n once** lets you select the input yourself within 45 seconds. Both actions end if verification fails. In this mode switching HDMI alone does nothing.
 4. **Back** pauses PC input and opens the controls. Press **OK** on the first item to stop and return to TV control. This closes the overlay and leaves the current input selected. Press Back again instead to resume. Leaving the menu open for 45 seconds ends the session.
 5. On the PC, **Ctrl+Alt+F10** stops the receiver even when another app has focus. Ctrl+C in the receiver console also stops it. A Windows session change, disconnect or the 15-minute limit ends authorization. Start and authorize again for another session. Input traffic and additional F9 presses cannot extend it.
 
@@ -38,7 +52,7 @@ Close PC window sends Alt+F4, which may discard work or show a shutdown dialog o
 
 ## What still needs hardware verification
 
-- The TV service checks the foreground application only during an authenticated session. It tries a local Luna subscription first. If unavailable, it requests only `READ_RUNNING_APPS` over SSAP at `127.0.0.1:3000` on the TV and may save a local SSAP permission key. If both methods fail, control stops. An accessible network port 3001 alone does not establish support. Do not disable certificate checks or grant root to work around a refusal.
+- Automatic activation requires local Luna foreground access. During authenticated sessions the TV service also maintains a foreground subscription. It tries a local Luna subscription first. If unavailable, it requests only `READ_RUNNING_APPS` over SSAP at `127.0.0.1:3000` on the TV and may save a local SSAP permission key. If both methods fail, control stops. An accessible network port 3001 alone does not establish support. Do not disable certificate checks or grant root to work around a refusal.
 - Forwarding also requires the configured HDMI input, a positive activation report, no explicit signal loss, and a visible, focused overlay. Losing focus suspends input immediately and closes the overlay after 1.5 seconds. Leaving the input ends the session. The service acknowledges batches in order. A lost acknowledgement closes the session. Windows attempts to release held inputs on pause or disconnect.
 - Motion uses LG's [sensor2 API](https://webostv.developer.lge.com/develop/references/magic-remote) with ordinary pointer events as fallback. It requests a faster interval when needed and attempts to restore the previous interval on exit. A crash can prevent restoration. Neither motion behavior nor the on-screen keyboard has been verified on LGMR1 hardware.
 - The package requests owner-only access for both configuration files. Actual file ownership, permissions and overlay behavior depend on the homebrew installer and firmware. If the app or service cannot read its own configuration, stop and check ownership before proceeding.
@@ -63,9 +77,9 @@ Tests use generated in-memory identities, simulated TV inputs and a disposable l
 1. Reserve stable private IPv4 addresses for the PC and TV. Use a trusted network. After building, open `CouchRemote.ps1` from the checkout in an ordinary Windows PowerShell session. Choose **Create private TV package** after entering both addresses and the actual PC HDMI port. The CLI equivalent is `MagicRemoteService.exe package <PC-IP> <TV-IP> <HDMI-number>` from the release directory.
 2. Keep `%LOCALAPPDATA%\CouchRemote\CouchRemote.ipk` private. It contains the TV's private key. Transfer it securely using your existing trusted homebrew package management workflow. Use manual IPK installation on the rooted TV. Do not enable Developer Mode or grant this app root access. Delete extra copies of the package after deployment.
 3. If an inbound firewall exception is required, review `Firewall.ps1`. Its explicit Allow action targets the built executable, Private profile, TCP 41230, and only the specified PC and TV. Preview from the repository with `.\Firewall.ps1 -Action Allow -PcAddress <PC-IP> -TvAddress <TV-IP> -WhatIf`. Only firewall administration requires elevation. Decline broad Windows firewall prompts. Check for older broad exceptions separately. The script does not change network categories or remove other rules.
-4. Follow [Starting and stopping a session](#starting-and-stopping-a-session). Only approve an expected TV permission prompt. If upgrading from 4.0, remove the old TV app and check for leftover activities first. Generate a fresh package and use matching versions on both ends.
+4. Choose [automatic HDMI control](#automatic-hdmi-control) or [manual sessions](#manual-sessions). Only approve an expected TV permission prompt. If upgrading from 4.0, remove the old TV app and check for leftover activities first. Generate a fresh package and use matching versions on both ends.
 
-Pairing again generates new certificates and invalidates the previous TV package. Stop the receiver first. A different PC, TV, HDMI port or address requires a new package. A copied package used from the allowed address can impersonate the TV during an authorization window. Re-pair if the package may have leaked.
+Pairing again generates new certificates and invalidates the previous TV package. Stop the receiver first. A different PC, TV, HDMI port or address requires a new package. A copied package used from the allowed address can impersonate the TV while the receiver is accepting connections. Re-pair if the package may have leaked.
 
 ## Local settings
 
@@ -88,7 +102,7 @@ Optional `cursorSpeed` and `scrollSpeed` range from 0.1 to 5.0. `longClick` is 2
 
 ## Removal
 
-Stop the receiver. Remove Couch Remote (`org.mrsremote.couch`) from the TV using your homebrew app manager and check for CouchRemoteAutoLaunch and CouchRemoteKeepAlive only if you previously used 4.0. Version 4.1 creates neither activity. Revoke its SSAP permission in the TV's device settings if available. If you added the narrow firewall rule, remove just that rule with `.\Firewall.ps1 -Action Remove` from an elevated terminal. Remove the per-user CouchRemote data folder and any saved IPKs to discard the credentials. No Windows service needs to be uninstalled.
+First disable automatic HDMI on the TV and remove the Windows sign-in shortcut as described above. Check that the TV no longer has a `CouchRemoteHDMIEnter` or `CouchRemoteHDMILeave` activity if removal could not be confirmed. Stop the receiver. Remove Couch Remote (`org.mrsremote.couch`) from the TV using your homebrew app manager and check for CouchRemoteAutoLaunch and CouchRemoteKeepAlive only if you previously used 4.0. Revoke its SSAP permission in the TV's device settings if available. If you added the narrow firewall rule, remove just that rule with `.\Firewall.ps1 -Action Remove` from an elevated terminal. Remove the per-user CouchRemote data folder and any saved IPKs to discard the credentials. No Windows service needs to be uninstalled.
 
 ## License and attribution
 

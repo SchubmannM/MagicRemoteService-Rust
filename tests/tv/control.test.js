@@ -93,7 +93,8 @@ testBridge();
             assert.equal(o.port,3000);
             return Object.assign(new EventEmitter(),{end(){this.emit("error");},destroy(){}});
         }},
-        "./bridge":(_service,_cfg,_tls,observe)=>{monitor=observe;}
+        "./bridge":(_service,_cfg,_tls,observe)=>{monitor=observe;},
+        "./automatic":()=>{}
     };
     vm.runInNewContext(fs.readFileSync("tv/service/service.js","utf8"),
         {require:name=>modules[name],Buffer,setTimeout,clearTimeout});
@@ -127,11 +128,12 @@ function element(){
     t.blur=()=>{if(t.focused){t.focused=false;t.emit("blur");}};
     return t;
 }
-function overlay(){
+function overlay(ticket){
     const els={}, requests={}, batches=[], timers=new Map();
     const get=id=>els[id]??=element();
     const document=Object.assign(element(),{createElement:element,getElementById:get,hidden:false,hasFocus:()=>true});
     const window=Object.assign(element(),{close(){this.closed=true;}});
+    if (ticket) window.PalmSystem={launchParams:JSON.stringify({couchTicket:ticket})};
     function schedule(fn,ms){const id={fn,ms};timers.set(id,fn);return id;}
     const context=vm.createContext({
         document,window,console,crypto:require("node:crypto").webcrypto,
@@ -158,7 +160,7 @@ function overlay(){
     function start(wait=false){
         assert.deepEqual(Object.keys(requests),[]);
         assert(get("pad").hidden);
-        assert.equal(get("choices").children.length,3);
+        assert.equal(get("choices").children.length,5);
         if(wait)press(40);
         press(13);
         assert(!requests.launch);
@@ -239,4 +241,22 @@ function overlay(){
     r.getAllInputStatus.onSuccess({subscribed:false});
     assert(r.stop);
 }
+{
+    const ticket="7".repeat(32);
+    const {requests:r,status,get}=overlay(ticket);
+    assert.equal(r.control.parameters.ticket,ticket);
+    r.control.onSuccess({subscribed:true,connected:true,target:true});
+    assert(!r.launch && get("pad").hidden);
+    status(true);
+    assert(!get("pad").hidden);
+    r.control.onSuccess({leave:true});
+    assert(r.stop && r.control.cancelled);
+}
+for (const enable of [true,false]){
+    const {requests:r,press}=overlay();
+    press(40);press(40);if(!enable)press(40);press(13);
+    assert.equal(r.automatic.parameters.enable,enable);
+    assert(!r.launch && !r.control);
+}
+require("./automatic.test");
 console.log("TV service, manual activation, LGMR1 menu, motion, release and shutdown checks passed.");

@@ -31,6 +31,7 @@ static FILES: &[(&str, &[u8])] = tv_files![
     "service/package.json",
     "service/service.js",
     "service/bridge.js",
+    "service/automatic.js",
     "app/controls.js",
     "service/services.json",
 ];

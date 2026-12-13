@@ -1,6 +1,6 @@
 "use strict";
 
-// WebOS owns this service's idle lifetime. A control subscription owns all session resources.
+// WebOS owns this service's idle lifetime. An automatic connection must be claimed by the overlay within a few seconds.
 module.exports = function createBridge(service, cfg, tls, monitor) {
     if (!/^[a-f0-9]{64}$/.test(cfg.capability) || !cfg.ca || !cfg.key || !cfg.cert ||
         !/^com\.webos\.app\.hdmi[1-4]$/.test(cfg.inputAppId)) throw new Error("Unpaired");
@@ -8,6 +8,7 @@ module.exports = function createBridge(service, cfg, tls, monitor) {
     const allowed = m => m.payload && m.payload.capability === cfg.capability;
     const reject = m => m.respond({returnValue:false,errorCode:1,errorText:"Session unavailable"});
     function send(c,update) {
+        if (!c.sub) return;
         try { c.sub.respond(Object.assign({returnValue:true},update)); }
         catch (_) { close(c); }
     }
@@ -18,17 +19,28 @@ module.exports = function createBridge(service, cfg, tls, monitor) {
         if (c.socket) c.socket.destroy();
         if (c.cancel) { try { c.cancel(); } catch (_) {} }
         if (reason) send(c,{leave:true,reason});
+        if (c.done) c.done();
     }
     function foreground(c,id) {
         if (current !== c || !c.verified) return;
         if (id===cfg.inputAppId) {
-            if (!c.target) { c.target=true; send(c,{target:true}); }
-        } else if (c.target) close(c,"Left PC input");
+            if (c.target) return;
+            c.target=true;
+            if (c.sub) return send(c,{target:true});
+            // Only launch our overlay after the paired PC has answered over
+            // mutual TLS and a fresh foreground subscription confirms HDMI.
+            c.ticket=require("crypto").randomBytes(16).toString("hex");
+            c.deadline=Date.now()+8000;
+            service.call("luna://com.webos.applicationManager/launch",
+                {id:cfg.appId,params:{couchTicket:c.ticket}},m=>{
+                    if (current===c && !m.payload.returnValue) close(c,"Overlay unavailable");
+                });
+        } else if (c.target || c.automatic) close(c,"Left PC input");
     }
     function tick(c) {
         if (current !== c) return;
         const now = Date.now();
-        if (now-c.lastSeen>4000 || now-c.lastPong>6500 || (!c.target && now>c.deadline))
+        if ((c.sub && now-c.lastSeen>4000) || now-c.lastPong>6500 || ((!c.sub || !c.target) && now>c.deadline))
             return close(c,"Session timed out");
         if (c.verified) c.socket.write(Buffer.from([0]));
     }
@@ -63,19 +75,36 @@ module.exports = function createBridge(service, cfg, tls, monitor) {
             }
         });
     }
-    const watch=service.register("control");
-    watch.on("request",m=>{
-        if (!allowed(m) || !m.isSubscription || current || !/^[a-f0-9]{32}$/.test(m.payload.session)) return reject(m);
+    function start(sub,done) {
         const now=Date.now();
-        const c=current={sub:m,id:m.payload.session,lastSeen:now,lastPong:now,deadline:now+45000,next:1};
+        const c=current={sub,done,automatic:!sub,id:sub && sub.payload.session,
+            lastSeen:now,lastPong:now,deadline:now+(sub?45000:8000),next:1};
         c.timer=setInterval(()=>tick(c),1000);
         send(c,{subscribed:true});
         if (current===c) {
             try { open(c); } catch (_) { close(c,"PC connection failed"); }
         }
+    }
+    const watch=service.register("control");
+    watch.on("request",m=>{
+        if (!allowed(m) || !m.isSubscription || !/^[a-f0-9]{32}$/.test(m.payload.session)) return reject(m);
+        if (!m.payload.ticket) {
+            if (current) return reject(m);
+            return start(m);
+        }
+        const c=current;
+        if (!c || c.sub || !c.target || c.ticket!==m.payload.ticket || Date.now()>c.deadline) return reject(m);
+        c.ticket=null;
+        c.sub=m;
+        c.id=m.payload.session;
+        c.lastSeen=Date.now();
+        const done=c.done;
+        c.done=null;
+        send(c,{subscribed:true,connected:true,target:true});
+        done();
     });
     watch.on("cancel",m=>{
-        if (current && current.sub.uniqueToken===m.uniqueToken) close(current);
+        if (current && current.sub && current.sub.uniqueToken===m.uniqueToken) close(current);
     });
     service.register("stop").on("request",m=>{
         if (!allowed(m)) return reject(m);
@@ -84,7 +113,7 @@ module.exports = function createBridge(service, cfg, tls, monitor) {
     });
     service.register("frames").on("request",m=>{
         const c=current, p=m.payload;
-        if (!c || !allowed(m) || c.id!==p.session) return reject(m);
+        if (!c || !c.sub || !allowed(m) || c.id!==p.session) return reject(m);
         const frames=p.frames;
         function invalid() {close(c,"Lost input synchronization");reject(m);}
         if (p.seq!==c.next++ || !Array.isArray(frames) || frames.length>64) return invalid();
@@ -116,4 +145,16 @@ module.exports = function createBridge(service, cfg, tls, monitor) {
             udp.send(packet,9,"255.255.255.255",err=>{udp.close(); if(err)reject(m);else m.respond({returnValue:true});});
         });
     });
+    return {
+        entered(done) {
+            if (current) return done();
+            start(null,done);
+        },
+        left() {
+            if (current && (current.automatic || current.target)) close(current,"Left PC input");
+        },
+        disable() {
+            if (current && current.automatic) close(current,"Automatic HDMI off");
+        }
+    };
 };

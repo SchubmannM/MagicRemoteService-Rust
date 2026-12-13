@@ -174,21 +174,22 @@ function beginIfReady(){
     pointer();
     tip("PC control on · Back for controls");
 }
-function connect(waitForInput) {
+function connect(waitForInput,ticket) {
     if (mode()!=="home") return;
     state.mode="connecting";
-    menu("Checking PC","Arm the PC with Ctrl + Alt + F9 before connecting.",[["Cancel",()=>end()]]);
+    if (!ticket) menu("Checking PC","Waiting for the paired receiver.",[["Cancel",()=>end()]]);
+    else panel.hidden=true;
     deadline(8000);
     const bytes=crypto.getRandomValues(new Uint8Array(16));
     session=Array.from(bytes,b=>b.toString(16).padStart(2,"0")).join("");
-    control=channel("control",{subscribe:true},{
+    control=channel("control",{subscribe:true,ticket},{
         onSuccess:r=>{
             if (mode()==="closed") return;
             if (r.leave) return end(r.reason);
             if (r.subscribed && !heartbeat) heartbeat=setInterval(flush,1000);
             if (r.connected && !state.verified) {
                 state.verified=true;
-                deadline(waitForInput?45000:25000);
+                deadline(ticket?8000:waitForInput?45000:25000);
                 $("heading").textContent="Waiting for "+hdmi;
                 $("description").textContent=waitForInput?"Select this input within 45 seconds.":"Allow local TV access if prompted.";
                 input=request("luna://com.webos.service.eim",{
@@ -202,7 +203,7 @@ function connect(waitForInput) {
                     },
                     onFailure:()=>end("HDMI status unavailable")
                 });
-                if (!waitForInput && mode()!=="closed") request("luna://com.webos.applicationManager",{
+                if (!ticket && !waitForInput && mode()!=="closed") request("luna://com.webos.applicationManager",{
                     method:"launch",parameters:{id:cfg.inputAppId},onFailure:()=>end("HDMI launch failed")
                 });
             }
@@ -251,7 +252,7 @@ document.addEventListener("keydown",e=>{
     if (code===461) {
         e.preventDefault();
         if (e.repeat || backTimer) return;
-        if (mode()==="home" || mode()==="connecting") return end();
+        if (mode()==="home" || mode()==="connecting" || mode()==="configuring") return end();
         backTimer=setTimeout(()=>end(),900);
         return;
     }
@@ -308,13 +309,39 @@ pad.addEventListener("wheel",e=>{
     },16);
 });
 
+function configureAutomatic(enable) {
+    if (mode()!=="home") return;
+    state.mode="configuring";
+    menu("Automatic HDMI","Checking TV permissions…",[["Close",()=>end()]]);
+    deadline(12000);
+    channel("automatic",{enable},{
+        onSuccess:()=>end(enable?"Ready. Switch to "+hdmi+" to start.":"Automatic HDMI disabled"),
+        onFailure:()=>end(enable?"Automatic HDMI unavailable. Try manual control.":"Could not confirm removal")
+    });
+}
 const home=[
     ["Connect on "+hdmi,()=>connect(false)],
-    ["Wait for "+hdmi+" once",()=>connect(true)]
+    ["Wait for "+hdmi+" once",()=>connect(true)],
+    ["Enable automatic HDMI",()=>configureAutomatic(true)],
+    ["Disable automatic HDMI",()=>configureAutomatic(false)]
 ];
 if (cfg.allowWake) home.push(["Wake PC",()=>channel("wake",{},{
     onSuccess:()=>tip("Wake request sent"),onFailure:()=>tip("Wake unavailable")
 })]);
 home.push(["Exit",()=>end()]);
-menu("Couch Remote","Arm the PC with Ctrl + Alt + F9. Choose an option with the arrows and OK.",home);
+function claimLaunch(event) {
+    if (mode()!=="home") return;
+    let params=event && event.detail;
+    if (!params || !params.couchTicket) {
+        try {
+            const system=window.webOSSystem || window.PalmSystem;
+            params=JSON.parse(system?.launchParams || "{}");
+        } catch (_) { return; }
+    }
+    if (/^[a-f0-9]{32}$/.test(params?.couchTicket)) connect(true,params.couchTicket);
+}
+document.addEventListener("webOSLaunch",claimLaunch);
+document.addEventListener("webOSRelaunch",claimLaunch);
+menu("Couch Remote","Enable automatic HDMI once to connect when switching to "+hdmi+". Manual PC mode requires Ctrl + Alt + F9.",home);
 deadline(60000);
+claimLaunch();
