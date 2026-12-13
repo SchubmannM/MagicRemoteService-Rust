@@ -1,10 +1,7 @@
 //! Injects mouse and keyboard input with `SendInput`.
 
 use crate::bindings::{InputEvent, MouseButton};
-use windows_sys::Win32::System::StationsAndDesktops::{CloseDesktop, OpenInputDesktop, SetThreadDesktop, DESKTOP_CONTROL_FLAGS};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
-
-const GENERIC_ALL: u32 = 0x1000_0000;
 
 fn mouse(flags: u32, dx: i32, dy: i32, data: i32) -> INPUT {
     INPUT { r#type: INPUT_MOUSE, Anonymous: INPUT_0 { mi: MOUSEINPUT { dx, dy, mouseData: data as u32, dwFlags: flags, time: 0, dwExtraInfo: 0 } } }
@@ -43,40 +40,12 @@ pub fn to_input(e: &InputEvent) -> INPUT {
     }
 }
 
-/// Moves this thread to the desktop that has input (the sign-in screen, a UAC prompt).
-fn follow_input_desktop() -> bool {
-    unsafe {
-        let desk = OpenInputDesktop(0 as DESKTOP_CONTROL_FLAGS, 1, GENERIC_ALL);
-        if desk.is_null() {
-            return false;
-        }
-        let ok = SetThreadDesktop(desk) != 0;
-        CloseDesktop(desk);
-        ok
-    }
-}
-
-/// Sends the events; when the input desktop changed under this thread, follows it and retries.
+/// Never switch desktops or retry on a privileged desktop.
 pub fn send(events: &[InputEvent]) -> u32 {
     if events.is_empty() {
         return 0;
     }
     let inputs: Vec<INPUT> = events.iter().map(to_input).collect();
     let size = std::mem::size_of::<INPUT>() as i32;
-    let sent = unsafe { SendInput(inputs.len() as u32, inputs.as_ptr(), size) };
-    if sent == 0 && follow_input_desktop() {
-        unsafe { SendInput(inputs.len() as u32, inputs.as_ptr(), size) }
-    } else {
-        sent
-    }
-}
-
-/// Milliseconds since the last input in this session (injected input counts too).
-pub fn idle_ms() -> Option<u32> {
-    let mut lii = LASTINPUTINFO { cbSize: std::mem::size_of::<LASTINPUTINFO>() as u32, dwTime: 0 };
-    if unsafe { GetLastInputInfo(&mut lii) } == 0 {
-        return None;
-    }
-    let now = unsafe { windows_sys::Win32::System::SystemInformation::GetTickCount() };
-    Some(now.wrapping_sub(lii.dwTime))
+    unsafe { SendInput(inputs.len() as u32, inputs.as_ptr(), size) }
 }

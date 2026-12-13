@@ -1,8 +1,8 @@
 <!DOCTYPE html>
 <html>
-	
+
 <head>
-	<title>MagicRemoteService</title>
+	<title>Couch Remote</title>
 	<style type="text/css">
 		@font-face {
 			font-family: Sandstone;
@@ -21,7 +21,7 @@
 		.screen {
 			position: fixed;
 			pointer-events: none;
-			
+
 			height: 100%;
 			width: 100%;
 		}
@@ -54,10 +54,10 @@
 			align-items: center;
 		}
 		div.align-flex-end {
-  			-webkit-align-items: flex-end;
+			-webkit-align-items: flex-end;
 			align-items: flex-end;
 		}
-		
+
 		div.window {
 			margin: 1.5rem;
 			pointer-events: auto;
@@ -88,7 +88,7 @@
 			max-width: 50%;
 			font-size: 1.5rem;
 		}
-		
+
 		#title{
 			-webkit-transform: translateY(-100%);
 			transform: translateY(-100%);
@@ -119,7 +119,7 @@
 
 <body>
 	<div class="screen flex justify-center">
-		<h1 id="title">MagicRemoteService</h1>
+		<h1 id="title">Couch Remote</h1>
 	</div>
 	<div class="screen">
 		<input id="keyboard" type="text" />
@@ -140,6 +140,7 @@
 	</script>
 	<script type="text/javascript" src="webOSTVjs-1.2.12/webOSTV.js" charset="utf-8"></script>
 	<script type="text/javascript" src="webOSTVjs-1.2.12/webOSTV-dev.js" charset="utf-8"></script>
+	<script type="text/javascript" src="controls.js"></script>
 	<script type="text/javascript" src="main.js" charset="utf-8"></script>
 </body>
 

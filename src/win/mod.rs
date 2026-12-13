@@ -1,18 +1,6 @@
-//! Win32 calls, kept out of the pure core.
-
-pub mod acl;
-pub mod audio;
-pub mod cursor;
-pub mod effects;
-pub mod eventlog;
 pub mod input;
-pub mod net;
-pub mod netlist;
 pub mod proc;
-pub mod registry;
 pub mod screens;
-pub mod service;
-pub mod tray;
 
 use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, HANDLE, INVALID_HANDLE_VALUE};
 
@@ -53,8 +41,3 @@ impl Drop for Handle {
 // A kernel handle may be used from any thread.
 unsafe impl Send for Handle {}
 unsafe impl Sync for Handle {}
-
-/// Directory holding the running exe, where `bindings.json` and `tv-config.json` live.
-pub fn exe_dir() -> std::path::PathBuf {
-    std::env::current_exe().ok().and_then(|p| p.parent().map(|d| d.to_path_buf())).unwrap_or_else(|| ".".into())
-}

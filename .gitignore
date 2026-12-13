@@ -362,3 +362,12 @@ nuget.exe
 
 # Rust
 /target/
+
+# Private offline pairings
+*.dpapi
+*.pem
+*.key
+pair.tmp
+tv/app/config.json
+tv/service/config.json
+CouchRemote/

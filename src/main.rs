@@ -1,162 +1,127 @@
-// A GUI-subsystem program: no console window for the service, the worker or the tray.
-#![windows_subsystem = "windows"]
+//! Manual, unelevated receiver and offline IPK generation. No install or auto-start path.
+use mrs::{receiver, tv, win, Result};
+use serde_json::{json, Value};
+use std::{
+    env, fs,
+    io::{self, Write},
+    os::windows::fs::OpenOptionsExt,
+    path::PathBuf,
+};
+use windows_sys::Win32::{Foundation::LocalFree, Security::Cryptography::*};
 
-use mrs::settings::Scope;
-use mrs::win::{proc, service};
-use mrs::worker::{self, Options};
-
-const HELP: &str = "MagicRemoteService - control this PC with the LG Magic Remote
-
-Usage:
-  MagicRemoteService.exe              Open the settings, which set everything up the first time
-                                      (Windows starts it as the service)
-  MagicRemoteService.exe install      Install or update the service from this exe and start it (admin)
-  MagicRemoteService.exe uninstall    Stop and remove the service (admin)
-  MagicRemoteService.exe ui           Open the settings window
-  MagicRemoteService.exe status       Show the service state and connected TVs
-  MagicRemoteService.exe private-network <id>
-                                      Make that network Private, so the firewall lets the TV in (admin)
-  MagicRemoteService.exe --version
-
-Running without the service:
-  --standalone   Run on its own with a tray icon
-  --port <n>     Listen for TVs on <n> and serve the settings on <n+1> (to try a build beside the service)
-  --no-ssdp      Don't answer the TV's network discovery";
-
-/// The settings API the window talks to: `--http-port`, else the service's (or, with no service
-/// running, this user's standalone) port plus one.
-fn ui_port(args: &[String]) -> u16 {
-    let given = args.iter().position(|a| a == "--http-port").and_then(|i| args.get(i + 1)?.parse().ok());
-    given.unwrap_or_else(|| {
-        let scope = if service::state() == Some(true) { Scope::Machine } else { Scope::current() };
-        scope.load().port.saturating_add(1)
-    })
-}
-
-/// Lets CLI commands print into the console they were started from.
-fn attach_console() {
-    use windows_sys::Win32::System::Console::{AttachConsole, ATTACH_PARENT_PROCESS};
-    unsafe { AttachConsole(ATTACH_PARENT_PROCESS) };
-}
-
-/// The settings window runs commands elevated and shows what happened from `--result-file`.
-fn write_result_file(args: &[String], result: &Result<String, String>) {
-    if let Some(path) = args.iter().position(|a| a == "--result-file").and_then(|i| args.get(i + 1)) {
-        let _ = std::fs::write(path, result.as_ref().unwrap_or_else(|e| e));
+fn dpapi(input: &mut [u8], protect: bool) -> Result<Vec<u8>> {
+    let source = CRYPT_INTEGER_BLOB { cbData: input.len().try_into()?, pbData: input.as_mut_ptr() };
+    unsafe {
+        let mut output = std::mem::zeroed();
+        let null = std::ptr::null();
+        let ok = if protect {
+            CryptProtectData(&source, std::ptr::null(), null, std::ptr::null(), std::ptr::null(), CRYPTPROTECT_UI_FORBIDDEN, &mut output)
+        } else {
+            CryptUnprotectData(&source, std::ptr::null_mut(), null, std::ptr::null(), std::ptr::null(), CRYPTPROTECT_UI_FORBIDDEN, &mut output)
+        };
+        if ok == 0 {
+            return Err(io::Error::last_os_error().into());
+        }
+        let result = std::slice::from_raw_parts(output.pbData, output.cbData as usize).to_vec();
+        LocalFree(output.pbData.cast());
+        Ok(result)
     }
 }
 
-fn print_result(r: Result<String, String>) -> i32 {
-    match r {
-        Ok(msg) => {
-            println!("{msg}");
-            0
-        }
-        Err(msg) => {
-            eprintln!("{msg}");
-            1
-        }
+fn main() -> Result<()> {
+    let args: Vec<_> = env::args().skip(1).collect();
+    if args.is_empty() || args[0] == "--help" {
+        println!("Couch Remote\n  package <PC-IP> <TV-IP> <HDMI 1-4>  Generate a new pairing and private TV IPK offline\n  run                                Start the paired receiver until Ctrl+C\n  displays                           List Windows displays");
+        return Ok(());
     }
-}
-
-/// Status from the running service's own API, without printing anything secret.
-fn status() -> Result<String, String> {
-    let state = match service::state() {
-        Some(true) => "running",
-        Some(false) => "installed, not running",
-        None => "not installed",
-    };
-    let port = Scope::Machine.load().port;
-    let mut out = format!("Service: {state}\nTV port: {port}\nSettings: {}", worker::settings_url(port + 1));
-    if let Ok(body) = mrs::client::get(port + 1, "/api/settings") {
-        if let Ok(v) = serde_json::from_str::<serde_json::Value>(&body) {
-            out += &format!("\nVersion: {}\nConnected TVs: {}", v["version"].as_str().unwrap_or("2.x (C#)"), v["connectedClients"]);
-            for c in v["clients"].as_array().into_iter().flatten() {
-                out += &format!("\n  {}", c["ip"].as_str().unwrap_or("?"));
+    win::proc::require_standard_user()?;
+    unsafe {
+        windows_sys::Win32::UI::HiDpi::SetProcessDpiAwarenessContext(windows_sys::Win32::UI::HiDpi::DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    }
+    if args == ["displays"] {
+        for d in win::screens::refresh().all.into_iter().filter(|d| d.active) {
+            println!("{}  {}", d.id, d.name)
+        }
+        return Ok(());
+    }
+    let dir = PathBuf::from(env::var_os("LOCALAPPDATA").ok_or("Missing LOCALAPPDATA")?).join("CouchRemote");
+    fs::create_dir_all(&dir)?;
+    // Rotation requires stopping the receiver, so old sessions cannot survive a re-pair.
+    let _lock = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .share_mode(0)
+        .open(dir.join("instance.lock"))
+        .map_err(|_| "Close the running receiver before pairing or starting another copy")?;
+    let state = dir.join("pair.dpapi");
+    let file = dir.join("bindings.json");
+    match args.as_slice() {
+        [cmd, pc, ip, hdmi] if cmd == "package" => {
+            let mut p = tv::pair(pc.parse()?, ip.parse()?, hdmi.parse()?)?;
+            if file.exists() {
+                tune(&mut p, &serde_json::from_slice(&fs::read(&file)?)?)?
+            } else {
+                tune(&mut p, &json!({}))?
             }
+            receiver::tls_config(&p.receiver)?;
+            let blob = dpapi(&mut serde_json::to_vec(&p.receiver)?, true)?;
+            let package = tv::package(&p);
+            let path = dir.join("CouchRemote.ipk");
+            if !file.exists() {
+                fs::write(&file, serde_json::to_vec_pretty(&json!({"bindings":{},"profiles":[]}))?)?
+            }
+            let tmp = dir.join("pair.tmp");
+            fs::write(&tmp, blob)?;
+            let mut out = fs::File::create(&path)?;
+            out.write_all(&package)?;
+            out.sync_all()?;
+            fs::rename(tmp, state)?;
+            println!(
+                "Old pairing revoked. Private TV package: {}\nProtect it like a password and delete it after manual deployment. No device contacted.",
+                path.display()
+            );
         }
-    } else {
-        out += "\nThe settings server is not answering.";
+        [cmd] if cmd == "run" => {
+            let mut bytes = fs::read(state).map_err(|_| "No local pairing. Use package first.")?;
+            let pair: Value = serde_json::from_slice(&dpapi(&mut bytes, false)?)?;
+            let settings: Value = serde_json::from_slice(&fs::read(file)?)?;
+            receiver::run(&pair, &settings)?;
+        }
+        _ => return Err("Unknown arguments. See --help".into()),
     }
-    Ok(out)
+    Ok(())
 }
 
-fn main() {
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    let code = match args.first().map(String::as_str) {
-        Some("install") => {
-            attach_console();
-            let result = service::install();
-            write_result_file(&args, &result);
-            print_result(result)
+fn tune(pair: &mut tv::Pair, settings: &Value) -> Result<()> {
+    for (name, default, min, max) in [("cursorSpeed", 1.0, 0.1, 5.0), ("scrollSpeed", 1.0, 0.1, 5.0), ("longClick", 1500.0, 250.0, 5000.0)] {
+        let n = settings.get(name).map_or(Some(default), Value::as_f64).ok_or("Expected numeric input setting")?;
+        if !(min..=max).contains(&n) {
+            return Err(format!("Invalid {name}").into());
         }
-        Some("private-network") => {
-            attach_console();
-            let result = match args.get(1) {
-                Some(id) => mrs::win::netlist::make_private(id),
-                None => Err("Usage: MagicRemoteService.exe private-network <network id>".into()),
-            };
-            write_result_file(&args, &result);
-            print_result(result)
+        pair.app[name] = json!(n);
+    }
+    if let Some(mac) = settings.get("wakeMac") {
+        let parts = mac.as_str().ok_or("Expected MAC address")?.split(':').collect::<Vec<_>>();
+        if parts.len() != 6 || parts.iter().any(|b| b.len() != 2 || !b.bytes().all(|v| v.is_ascii_hexdigit())) {
+            return Err("Expected six colon-separated MAC octets".into());
         }
-        Some("uninstall") => {
-            attach_console();
-            print_result(service::uninstall())
-        }
-        Some("status") => {
-            attach_console();
-            print_result(status())
-        }
-        Some("ui") => mrs::ui::run(ui_port(&args)),
-        Some("--version" | "version") => {
-            attach_console();
-            print_result(Ok(format!("MagicRemoteService {}", env!("CARGO_PKG_VERSION"))))
-        }
-        Some("help" | "--help" | "-h" | "/?") => {
-            attach_console();
-            print_result(Ok(HELP.into()))
-        }
-        _ => run(args),
-    };
-    std::process::exit(code);
+        pair.service["wakeMac"] = mac.clone();
+    }
+    Ok(())
 }
 
-fn run(args: Vec<String>) -> i32 {
-    let mut opts = Options { parent: None, port: None, ssdp: true, after: None, args: Vec::new() };
-    let mut service_worker = false;
-    let mut it = args.iter();
-    while let Some(a) = it.next() {
-        match a.as_str() {
-            "-c" => service_worker = true,
-            "--parent" => opts.parent = it.next().and_then(|v| v.parse().ok()),
-            "--after" => opts.after = it.next().and_then(|v| v.parse().ok()),
-            "--port" => {
-                opts.port = it.next().and_then(|v| v.parse().ok());
-                opts.args.extend(["--port".to_string(), opts.port.unwrap_or_default().to_string()]);
-            }
-            "--no-ssdp" => {
-                opts.ssdp = false;
-                opts.args.push(a.clone());
-            }
-            _ => {}
-        }
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn wake_is_opt_in_and_tuning_is_bounded() {
+        let mut p = tv::pair("10.0.0.1".parse().unwrap(), "10.0.0.2".parse().unwrap(), 2).unwrap();
+        tune(&mut p, &json!({})).unwrap();
+        assert!(p.service.get("wakeMac").is_none());
+        assert!(tune(&mut p, &json!({"longClick":0})).is_err());
+        assert!(tune(&mut p, &json!({"wakeMac":"invalid"})).is_err());
+        tune(&mut p, &json!({"wakeMac":"02:00:00:00:00:01","cursorSpeed":2.0})).unwrap();
+        assert_eq!(p.app["cursorSpeed"], 2.0);
     }
-    if service_worker {
-        // Started by the service: needs to know which process to follow
-        opts.parent = opts.parent.or(Some(0));
-        return worker::run(opts);
-    }
-    if args.is_empty() {
-        // Started by the service control manager: run the supervisor
-        if service::run().is_ok() {
-            return 0;
-        }
-        // Started by hand: show the settings, which also install the service the first time. An
-        // earlier version's "Start with Windows" (without the service) ran the bare exe: keep
-        // running on its own for that.
-        if !proc::is_system() && !worker::legacy_standalone_startup() {
-            return mrs::ui::run(ui_port(&[]));
-        }
-    }
-    worker::run(opts)
 }

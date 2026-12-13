@@ -1,4 +1,4 @@
-//! What each remote button does, as stored in `bindings.json` and shown by the web UI.
+//! Per-user input profiles. Only fixed actions and keyboard/mouse events are supported.
 
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, HashMap};
@@ -10,10 +10,10 @@ pub enum MouseButton {
     Middle,
 }
 
-/// Actions the TV app performs itself; the value is the byte the TV expects.
+/// No general command runner.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Action {
-    Shutdown = 0x01,
+    Steam,
     Keyboard = 0x02,
 }
 
@@ -29,7 +29,6 @@ pub enum Bind {
     Mouse(MouseButton),
     Key(KeyStroke),
     Action(Action),
-    Command(String),
 }
 
 /// The buttons a binding can change: the webOS key code the TV app forwards, and its name.
@@ -96,9 +95,9 @@ pub fn defaults() -> BindMap {
     for (i, scan) in numpad_scan.into_iter().enumerate() {
         m.insert(0x0030 + i as u16, vec![key(0x60 + i as u8, scan, false)]);
     }
-    m.insert(0x0193, vec![Bind::Action(Action::Shutdown)]); // Red
-    m.insert(0x0194, vec![WIN]); // Green
-    m.insert(0x0195, vec![Bind::Mouse(MouseButton::Right)]); // Yellow
+    m.insert(0x0193, vec![ALT, key(0x73, 0x3e, false)]); // Red: Alt+F4
+    m.insert(0x0194, vec![Bind::Action(Action::Steam)]);
+    m.insert(0x0195, vec![]); // Yellow stays on the TV
     m.insert(0x0196, vec![Bind::Action(Action::Keyboard)]); // Blue
     m.insert(0x01CD, vec![key(0x1B, 0x01, false)]); // Back -> Escape
     m.insert(0x019F, vec![key(0xB3, 0x00, false)]); // Play -> media Play/Pause
@@ -141,8 +140,12 @@ fn parse_entry(e: &Value, out: &mut Vec<Bind>) -> Result<(), String> {
             }
             out.push(Bind::Key(stroke));
         }
-        "action" => out.push(Bind::Action(if s("value")? == "shutdown" { Action::Shutdown } else { Action::Keyboard })),
-        "command" => out.push(Bind::Command(s("command")?.to_string())),
+        "action" => out.push(Bind::Action(match s("value")? {
+            "steam" => Action::Steam,
+            "keyboard" => Action::Keyboard,
+            _ => return Err("unsupported action".into()),
+        })),
+
         other => return Err(format!("unknown type \"{other}\"")),
     }
     Ok(())
@@ -232,8 +235,7 @@ pub fn to_json(map: &BindMap) -> Value {
                     json!({"type": "mouse", "value": match m { MouseButton::Left => "left", MouseButton::Right => "right", MouseButton::Middle => "middle" }})
                 }
                 Bind::Key(k) => json!({"type": "keyboard", "virtualKey": k.vk, "scanCode": k.scan, "extended": k.extended}),
-                Bind::Action(a) => json!({"type": "action", "value": match a { Action::Shutdown => "shutdown", Action::Keyboard => "keyboard" }}),
-                Bind::Command(c) => json!({"type": "command", "command": c}),
+                Bind::Action(a) => json!({"type": "action", "value": match a { Action::Steam => "steam", Action::Keyboard => "keyboard" }}),
             })
             .collect();
         obj.insert(format_code(*code), Value::Array(list));
@@ -272,8 +274,8 @@ pub enum InputEvent {
     },
 }
 
-/// What a key press does once compiled. Like the C# service, injected input wins over
-/// TV actions, which win over commands, when one button mixes them.
+/// Injected input takes precedence over actions.
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Plan {
     /// Press in order on key down; `up` releases in reverse order (Ctrl+C: C up, then Ctrl up).
@@ -282,19 +284,17 @@ pub enum Plan {
         up: Vec<InputEvent>,
     },
     Actions(Vec<Action>),
-    Commands(Vec<String>),
 }
 
 pub fn plan(binds: &[Bind]) -> Option<Plan> {
     let mut down = Vec::new();
     let mut actions = Vec::new();
-    let mut commands = Vec::new();
+
     for b in binds {
         match b {
             Bind::Mouse(button) => down.push(InputEvent::Button { button: *button, down: true }),
             Bind::Key(k) => down.push(InputEvent::Key { vk: k.vk as u16, scan: k.scan as u16, extended: k.extended, down: true }),
             Bind::Action(a) => actions.push(*a),
-            Bind::Command(c) => commands.push(c.clone()),
         }
     }
     if !down.is_empty() {
@@ -310,8 +310,6 @@ pub fn plan(binds: &[Bind]) -> Option<Plan> {
         Some(Plan::Inputs { down, up })
     } else if !actions.is_empty() {
         Some(Plan::Actions(actions))
-    } else if !commands.is_empty() {
-        Some(Plan::Commands(commands))
     } else {
         None
     }
@@ -367,11 +365,6 @@ impl Compiled {
     }
 }
 
-/// Characters a command binding may not contain: they would chain a second command.
-pub fn command_is_safe(command: &str) -> bool {
-    !command.contains(['&', '|', ';', '>', '<'])
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -388,7 +381,7 @@ mod tests {
     fn defaults_round_trip_through_json() {
         let json = to_json(&defaults());
         assert_eq!(json["0x01CD"], json!([{"type": "keyboard", "virtualKey": 27, "scanCode": 1, "extended": false}]));
-        assert_eq!(json["0x0193"], json!([{"type": "action", "value": "shutdown"}]));
+        assert_eq!(json["0x0194"], json!([{"type":"action","value":"steam"}]));
         let (map, problems) = from_file(&json!({ "bindings": json }));
         assert!(problems.is_empty());
         assert_eq!(map, defaults());
@@ -399,14 +392,14 @@ mod tests {
         let doc = json!({"bindings": {
             "0x0002": [{"type": "mouse", "value": "middle"}],
             "0x0194": [{"type": "keyboard", "virtualKey": 68, "scanCode": 32, "extended": false, "mods": {"win": true, "ctrl": true, "alt": false}}],
-            "0x0196": [{"type": "command", "command": "notepad.exe"}],
+
             "0x0030": []
         }});
         let (map, problems) = from_file(&doc);
         assert!(problems.is_empty());
         assert_eq!(map[&0x0002], vec![Bind::Mouse(MouseButton::Middle)]);
         assert_eq!(map[&0x0194], vec![CTRL, WIN, key(68, 32, false)]);
-        assert_eq!(map[&0x0196], vec![Bind::Command("notepad.exe".into())]);
+
         assert!(map[&0x0030].is_empty(), "an empty list unbinds the button");
         assert_eq!(map[&0x0001], defaults()[&0x0001]);
     }
@@ -433,15 +426,15 @@ mod tests {
         assert_eq!(up[0], InputEvent::Key { vk: 0x43, scan: 0x2E, extended: false, down: false });
         assert_eq!(up[1], InputEvent::Key { vk: 0x11, scan: 0x1D, extended: false, down: false });
         assert!(matches!(plan(&[Bind::Action(Action::Keyboard), Bind::Mouse(MouseButton::Left)]), Some(Plan::Inputs { .. })));
-        assert_eq!(plan(&[Bind::Command("a".into()), Bind::Action(Action::Shutdown)]), Some(Plan::Actions(vec![Action::Shutdown])));
+
         assert_eq!(plan(&[]), None);
-        assert_eq!(Compiled::new(&defaults()).plans.len(), 30);
+        assert_eq!(Compiled::new(&defaults()).plans.len(), 29);
     }
 
     #[test]
     fn profiles_override_only_their_buttons_for_their_apps() {
         let doc = json!({
-            "bindings": {"0x0193": [{"type": "command", "command": "calc.exe"}]},
+            "bindings": {"0x0193": [{"type":"action","value":"steam"}]},
             "profiles": [
                 {"name": "Media", "apps": ["VLC", "PotPlayerMini64"], "bindings": {
                     "0x0193": [{"type": "keyboard", "virtualKey": 32, "scanCode": 57, "extended": false}],
@@ -462,10 +455,10 @@ mod tests {
             down: vec![InputEvent::Key { vk: 32, scan: 57, extended: false, down: true }],
             up: vec![InputEvent::Key { vk: 32, scan: 57, extended: false, down: false }],
         });
-        // Red: space in VLC (any case), the normal command elsewhere or with no app known
+
         assert_eq!(c.plan_for(0x0193, Some("VLC")), space);
-        assert_eq!(c.plan_for(0x0193, Some("notepad")), Some(&Plan::Commands(vec!["calc.exe".into()])));
-        assert_eq!(c.plan_for(0x0193, None), Some(&Plan::Commands(vec!["calc.exe".into()])));
+        assert_eq!(c.plan_for(0x0193, Some("notepad")), Some(&Plan::Actions(vec![Action::Steam])));
+        assert_eq!(c.plan_for(0x0193, None), Some(&Plan::Actions(vec![Action::Steam])));
         // Green does nothing in VLC; buttons a profile leaves alone keep their binding
         assert_eq!(c.plan_for(0x0194, Some("VLC")), None);
         assert!(c.plan_for(0x0001, Some("vlc")).is_some(), "the app-less profile never applies");
@@ -483,10 +476,8 @@ mod tests {
     }
 
     #[test]
-    fn unsafe_commands_are_detected() {
-        assert!(command_is_safe("C:\\Tools\\app.exe --flag"));
-        for bad in ["a & b", "a | b", "a; b", "a > f", "a < f", "a && b"] {
-            assert!(!command_is_safe(bad), "{bad}");
-        }
+    fn reject_unsafe_bindings() {
+        let (_, errors) = from_file(&json!({"bindings":{"0x0193":[{"type":"command","command":"example"},{"type":"action","value":"shutdown"}]}}));
+        assert_eq!(errors.len(), 2);
     }
 }

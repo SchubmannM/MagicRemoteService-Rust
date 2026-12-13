@@ -1,369 +1,24 @@
-
-try {
-
-Date.prototype.toISOSecondString = function() {
-	return ("00" + this.getUTCFullYear().toString()).slice(-4) + "-" + ("00" + (this.getUTCMonth() + 1).toString()).slice(-2) + "-" + ("00" + this.getUTCDate().toString()).slice(-2) + " " + ("00" + this.getUTCHours().toString()).slice(-2) + ":" + ("00" + this.getUTCMinutes().toString()).slice(-2) + ":" + ("00" + this.getUTCSeconds().toString()).slice(-2) + "Z"
-}
-
+"use strict";
 var Service = require("webos-service");
-var Dgram = require("dgram");
 var Fs = require("fs");
-
-// Config defaults — overridden by config.json
-var bDebug = false;
-var bOverlay = true;
-var bExtend = true;
-var strAppId = "com.cathwyler.magicremoteservice";
-var strInputAppId = "com.webos.app.hdmi1";
-
-// Load config.json
-try {
-	var cfgData = Fs.readFileSync("./config.json", "utf8");
-	var cfg = JSON.parse(cfgData);
-	if(cfg.appId) strAppId = cfg.appId;
-	if(cfg.inputAppId) strInputAppId = cfg.inputAppId;
-	if(cfg.overlay !== undefined) bOverlay = cfg.overlay;
-	if(cfg.extend !== undefined) bExtend = cfg.extend;
-} catch(e) {
-	// config.json not found — use defaults
-}
-
+var cfg = JSON.parse(Fs.readFileSync("./config.json", "utf8"));
+var strAppId = cfg.appId;
 var serService = new Service(strAppId + ".service");
+var bridge = require("./bridge")(serService, cfg, require("tls"));
+setInterval(bridge.tick, 2000);
+function LogIfDebug() {}
+function ConsoleLog() {}
+function ConsoleError(label) { console.warn(label); }
+function reportError(label) { console.warn(label); }
 
-var arrLog = [];
-var dLog = {};
-// Log lines the app hasn't collected yet. The service runs for days while the app is closed, so
-// only the most recent ones are kept.
-var LOG_BACKLOG = 200;
-function PushLog(oLog) {
-	arrLog.push(oLog);
-	if(arrLog.length > LOG_BACKLOG) {
-		arrLog.splice(0, arrLog.length - LOG_BACKLOG);
-	}
-}
-var metLog = serService.register("log");
-metLog.on("request", function(mMessage) {
-	try {
-		if(mMessage.isSubscription) {
-			dLog[mMessage.uniqueToken] = mMessage;
-			mMessage.respond({
-				subscribed: true,
-				returnValue: true
-			});
-		} else if(!(arrLog.length > 0)) {
-			mMessage.respond({
-				returnValue: true
-			});
-		}
-		while(arrLog.length > 0) {
-			mMessage.respond({
-				log: arrLog.shift(),
-				returnValue: true
-			});
-		}
-	} catch(eError) {
-		mMessage.respond({
-			errorCode: "1",
-			errorText: eError.message,
-			returnValue: false
-		});
-	}
-}); 
-metLog.on("cancel", function(mMessage) { 
-	delete dLog[mMessage.uniqueToken]; 
-});
-
-Object.defineProperty(Object.prototype, "toString", {
-	value: function() {
-		var arrAncestor = [];
-		return JSON.stringify(this, function(k, o) {
-			if(typeof o !== "object" || o === null) {
-				return o;
-			} else {
-				while(arrAncestor.length > 0 && arrAncestor[arrAncestor.length - 1] !== this) {
-					arrAncestor.pop();
-				}
-				if(arrAncestor.indexOf(o) !== -1 ) {
-					return "[Circular]";
-				}
-				arrAncestor.push(o);
-				return o;
-			}
-		});
-	},
-	enumerable: false,
-	writable: true,
-	configurable: true
-});
-function SendLog() {
-	try {
-		if(Object.keys(dLog).length > 0){
-			while(arrLog.length > 0) {
-				var oLog = arrLog.shift();
-				for(var uniqueToken in dLog) {
-					dLog[uniqueToken].respond({
-						log: oLog,
-						returnValue: true
-					});
-				}
-			}
-		}
-	} catch(eError) {
-		for(var uniqueToken in dLog) {       
-			dLog[uniqueToken].respond({
-				errorCode: "1",
-				errorText: eError.message,
-				returnValue: false
-			});
-		}
-	}
-}
-
-function Log() {
-	console.log.apply(console, arguments);
-	PushLog({
-		bConsole: false,
-		iType: 0,
-		strMessage: (new Date()).toString() + " " + Array.prototype.slice.call(arguments).map(function(x) {
-			if(typeof x !== "object" || x === null) {
-				return x;
-			} else {
-				return x.toString();
-			}
-		}).join("")
-	});
-	SendLog();
-}
-
-function LogIfDebug() {};
-if(bDebug) {
-	LogIfDebug = function() {
-		Log.apply(this, arguments);
-	}
-}
-
-function Warn() {
-	console.warn.apply(console, arguments);
-	PushLog({
-		bConsole: false,
-		iType: 1,
-		strMessage: (new Date()).toString() + " " + Array.prototype.slice.call(arguments).map(function(x) {
-			if(typeof x !== "object" || x === null) {
-				return x;
-			} else {
-				return x.toString();
-			}
-		}).join("")
-	});
-	SendLog();
-}
-
-function Error() {
-	console.error.apply(console, arguments);
-	PushLog({
-		bConsole: false,
-		iType: 2,
-		strMessage: (new Date()).toString() + " " + Array.prototype.slice.call(arguments).map(function(x) {
-			if(typeof x !== "object" || x === null) {
-				return x;
-			} else {
-				return x.toString();
-			}
-		}).join("")
-	});
-	SendLog();
-}
-
-function ConsoleLog() {
-	console.log.apply(console, arguments);
-	PushLog({
-		bConsole: true,
-		iType: 0,
-		strMessage: (new Date()).toString() + " " + Array.prototype.slice.call(arguments).map(function(x) {
-			if(typeof x !== "object" || x === null) {
-				return x;
-			} else {
-				return x.toString();
-			}
-		}).join("")
-	});
-	SendLog();
-}
-
-function ConsoleWarn() {
-	console.warn.apply(console, arguments);
-	PushLog({
-		bConsole: true,
-		iType: 1,
-		strMessage: (new Date()).toString() + " " + Array.prototype.slice.call(arguments).map(function(x) {
-			if(typeof x !== "object" || x === null) {
-				return x;
-			} else {
-				return x.toString();
-			}
-		}).join("")
-	});
-	SendLog();
-}
-
-function ConsoleError() {
-	console.error.apply(console, arguments);
-	PushLog({
-		bConsole: true,
-		iType: 2,
-		strMessage: (new Date()).toString() + " " + Array.prototype.slice.call(arguments).map(function(x) {
-			if(typeof x !== "object" || x === null) {
-				return x;
-			} else {
-				return x.toString();
-			}
-		}).join("")
-	});
-	SendLog();
-}
-
-var socClient = Dgram.createSocket("udp4");
-socClient.on("listening", function() {
-	socClient.setBroadcast(true);
-});
-
-// SSDP Auto-Discovery
-var SSDP_MULTICAST = "239.255.255.250";
-var SSDP_PORT = 1900;
-var SSDP_USN = "urn:magicremoteservice:service:remote:1";
-
-var metDiscover = serService.register("discover");
-metDiscover.on("request", function(mMessage) {
-	var timeout = mMessage.payload.timeout || 3000;
-	var socSsdp = Dgram.createSocket({type: "udp4", reuseAddr: true});
-	var discovered = null;
-	var bResponded = false;
-
-	var searchMsg = "M-SEARCH * HTTP/1.1\r\n" +
-		"HOST: " + SSDP_MULTICAST + ":" + SSDP_PORT + "\r\n" +
-		"MAN: \"ssdp:discover\"\r\n" +
-		"MX: 2\r\n" +
-		"ST: " + SSDP_USN + "\r\n\r\n";
-
-	socSsdp.on("message", function(msg, rinfo) {
-		try {
-			var response = msg.toString();
-			if(response.indexOf(SSDP_USN) !== -1) {
-				var locationMatch = response.match(/LOCATION:\s*ws:\/\/(\S+):(\d+)/i);
-				if(locationMatch) {
-					discovered = {
-						ip: locationMatch[1],
-						port: parseInt(locationMatch[2], 10),
-						source: rinfo.address
-					};
-					ConsoleLog("SSDP: Discovered MagicRemoteService at " + discovered.ip + ":" + discovered.port);
-					socSsdp.close();
-					if(bResponded) return;
-					bResponded = true;
-					mMessage.respond({
-						returnValue: true,
-						found: true,
-						ip: discovered.ip,
-						port: discovered.port
-					});
-				}
-			}
-		} catch(e) {
-			ConsoleWarn("SSDP: Parse error: " + e);
-		}
-	});
-
-	socSsdp.on("error", function(err) {
-		ConsoleWarn("SSDP: Socket error: " + err);
-		mMessage.respond({
-			returnValue: true,
-			found: false,
-			error: err.toString()
-		});
-	});
-
-	socSsdp.bind(function() {
-		var buf = Buffer.from(searchMsg);
-		socSsdp.send(buf, 0, buf.length, SSDP_PORT, SSDP_MULTICAST);
-		ConsoleLog("SSDP: Sent M-SEARCH for " + SSDP_USN);
-	});
-
-	setTimeout(function() {
-		if(!discovered) {
-			try { socSsdp.close(); } catch(e) {}
-			ConsoleLog("SSDP: Discovery timeout after " + timeout + "ms");
-			if(bResponded) return;
-			bResponded = true;
-			mMessage.respond({
-				returnValue: true,
-				found: false
-			});
-		}
-	}, timeout);
-});
-
-var bufWol = Buffer.alloc(102);
-bufWol.fill(0xFF, 0, 6);
-var metWol = serService.register("wol");
-metWol.on("request", function(mMessage) {
-	try {
-		for(var iWol = 6, iMac = 0; iWol < bufWol.length; iWol++, iMac++) {
-			bufWol[iWol] = mMessage.payload.mMac.arrMac[iMac % mMessage.payload.mMac.arrMac.length];
-		}
-		socClient.send(bufWol, 0, bufWol.length, 9, mMessage.payload.strBroadcast);
-		
-		mMessage.respond({
-			strBuffer: bufWol.toString("hex"),
-			returnValue: true
-		});
-	} catch(eError) {
-		mMessage.respond({
-			errorCode: "1",
-			errorText: eError.message,
-			returnValue: false
-		});
-	}
-});
-
-if(bOverlay){
-	// strInputAppId loaded from config.json at top of file
-
-	serService.activityManager.create("MagicRemoteServiceKeepAlive");
+// The only WebSocket is local to the TV for foreground app notifications.
+	serService.activityManager.create("CouchRemoteKeepAlive");
 
 	// Heartbeat: re-create keep-alive activity every 60s to prevent
 	// webOS from killing the service due to inactivity (webOS 25 fix)
 	setInterval(function() {
-		serService.activityManager.create("MagicRemoteServiceKeepAlive");
+		serService.activityManager.create("CouchRemoteKeepAlive");
 	}, 60000);
-
-	var dClose = {};
-	var metClose = serService.register("close");
-	metClose.on("request", function(mMessage) {
-		try {
-			if(mMessage.isSubscription) {
-				dClose[mMessage.uniqueToken] = mMessage;
-				mMessage.respond({
-					subscribed: true,
-					returnValue: true
-				});
-			} else {
-				LogIfDebug("Close subscription");
-				mMessage.respond({
-					returnValue: true
-				});
-			}
-		} catch(eError) {
-			mMessage.respond({
-				errorCode: "1",
-				errorText: eError.message,
-				returnValue: false
-			});
-		}
-	});
-	metClose.on("cancel", function(mMessage) { 
-		delete dClose[mMessage.uniqueToken]; 
-	});
-
 	var metLaunch = serService.register("launch");
 	metLaunch.on("request", function(mMessage) {
 		try {
@@ -392,8 +47,8 @@ if(bOverlay){
 	function CreateAutoLaunch() {
 		serService.call("luna://com.palm.activitymanager/create", {
 			activity: {
-				name: "MagicRemoteServiceAutoLaunch",
-				description: "MagicRemoteService auto launch",
+				name: "CouchRemoteAutoLaunch",
+				description: "Couch Remote auto launch",
 				type: {
 					foreground: true,
 					persist: true,
@@ -413,17 +68,17 @@ if(bOverlay){
 					ConsoleLog("Create auto launch");
 					AdoptAutoLaunch();
 				} else {
-					Error("Create auto launch response error [", mMessage.payload.errorText, "]");
+					reportError("Create auto launch response error [", mMessage.payload.errorText, "]");
 				}
 			} catch(eError) {
-				Error("Create auto launch response error [", eError, "]");
+				reportError("Create auto launch response error [", eError, "]");
 			}
 		});
 	}
 	var subAutoLaunch = null;
 	function AdoptAutoLaunch(){
 		subAutoLaunch = serService.subscribe("luna://com.palm.activitymanager/adopt", {
-			activityName: "MagicRemoteServiceAutoLaunch",
+			activityName: "CouchRemoteAutoLaunch",
 			wait: true,
 			subscribe: true,
 			detailedEvents: true //WebOS 3
@@ -455,23 +110,23 @@ if(bOverlay){
 							CreateAutoLaunch();
 							break;
 						default:
-							Error("Subscribe auto launch response error [", mMessage.payload.errorText, "]");
+							reportError("Subscribe auto launch response error [", mMessage.payload.errorText, "]");
 							break;
 					}
 				}
 			} catch(eError) {
-				Error("Subscribe auto launch response error [", eError, "]");
+				reportError("Subscribe auto launch response error [", eError, "]");
 			}
 		});
 	}
 	if(subAutoLaunch === null) {
 		AdoptAutoLaunch();
 	}
-	
+
 	var Http = require("http");
 	var Crypto = require("crypto");
 
-	var bApp = false;
+
 	var strSsapClientKey = null;
 	var uiSsapId = 1;
 	var iSsapReconnectTimeout = 0;
@@ -495,7 +150,7 @@ if(bOverlay){
 	}
 
 	function SsapLaunch() {
-		var strSsapWebSocketClientKey = Buffer.from("13-" + Date.now()).toString("base64");
+		var strSsapWebSocketClientKey = Crypto.randomBytes(16).toString("base64");
 		var haSsapWebSocketShaSum = Crypto.createHash("sha1");
 		haSsapWebSocketShaSum.update(strSsapWebSocketClientKey + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11");
 
@@ -525,7 +180,7 @@ if(bOverlay){
 		});
 		hrSsap.on("upgrade", function(hsrSsap, socSsap, hSsap) {
 			if(hsrSsap.headers["sec-websocket-accept"] !== haSsapWebSocketShaSum.digest("base64")) {
-				Error("Ssap invalid server key");
+				SsapRetry();
 				socSsap.end();
 			} else {
 				socSsap.setTimeout(0);
@@ -535,7 +190,7 @@ if(bOverlay){
 					LogIfDebug("Ssap socket error", eError.message);
 				});
 				socSsap.on("close", function() {
-					LogIfDebug("Ssap close");
+					bridge.foreground(null);
 					SsapRetry();
 				});
 				// A frame can arrive split across data events: keep its start until the rest comes
@@ -544,11 +199,11 @@ if(bOverlay){
 					try{
 						bufPending = UnframeData(Buffer.concat([bufPending, bufStream]), function(bufFrame, bFin, bRsv1, bRsv2, bRsv3, ucOpcode, bufMask, bufData) {
 							if(!bFin) {
-								Error("Ssap unable to process split frame", bufFrame);
+								reportError("Ssap unable to process split frame", bufFrame);
 							} else {
 								switch(ucOpcode) {
 									case 0x0: //Continuation
-										Error("Ssap unable to process split frame", bufFrame);
+										reportError("Ssap unable to process split frame", bufFrame);
 										break;
 									case 0x1: //Text
 										if(bufMask !== undefined) {
@@ -593,35 +248,19 @@ if(bOverlay){
 													payload: {}
 												}), true, false, false, false, 0x1), "binary");
 												break;
+											case "error":
+												bridge.foreground(null);
+												break;
 											case "response":
-												switch(mMessage.payload.appId) {
-													case strInputAppId:
-														LogIfDebug("Get foreground app info launch");
-														bApp = true;
-														serService.call("luna://com.webos.applicationManager/launch", {
-															id: strAppId
-														});
-														break;
-													default:
-														if(bApp) {
-															LogIfDebug("Get foreground app info close");
-															bApp = false;
-															for(var uniqueToken in dClose) {
-																dClose[uniqueToken].respond({
-																	returnValue: true
-																});
-															} 
-														}
-														break;
-												}
+												bridge.foreground(mMessage.payload.appId);
 												break;
 										}
 										break;
 									case 0x2: //Binary
-										Error("Ssap unable to process binary frame", bufFrame);
+										reportError("Ssap unable to process binary frame", bufFrame);
 										break;
 									case 0x8: //Close
-										LogIfDebug("Ssap close frame", bufFrame);
+										socSsap.destroy();
 										break;
 									case 0x9: //Ping
 										LogIfDebug("Ssap data Ping", bufFrame);
@@ -631,17 +270,17 @@ if(bOverlay){
 										socSsap.write(FrameData(bufData, true, false, false, false, 0xA), "binary");
 										break;
 									case 0xA: //Pong
-										Error("Ssap unable to process pong frame", bufFrame);
+										reportError("Ssap unable to process pong frame", bufFrame);
 										break;
 									default:
-										Error("Ssap unprocessed message", bufFrame);
+										reportError("Ssap unprocessed message", bufFrame);
 										break;
 								}
 							}
 						});
 					} catch(eError) {
 						bufPending = Buffer.alloc(0);
-						Error("data error [", eError, "]");
+						socSsap.destroy();
 					}
 				});
 				try {
@@ -652,11 +291,11 @@ if(bOverlay){
 							deviceType: "tv",
 							deviceOS: "webOS",
 							appId: strAppId,
-							appName: "MagicRemoteService"
+							appName: "Couch Remote"
 						}
 					}), true, false, false, false, 0x1), "binary");
 				} catch(eError) {
-					Error("Ssap open error [", eError, "]");
+					reportError("Ssap open error [", eError, "]");
 				}
 				LogIfDebug("Ssap open");
 			}
@@ -743,134 +382,3 @@ if(bOverlay){
 		}
 		return bufData;
 	}
-} else {
-	serService.call("luna://com.palm.activitymanager/cancel", {
-		activityName: "MagicRemoteServiceAutoLaunch"
-	});
-}
-
-if(bExtend){
-	var metExtend = serService.register("extend");
-	metExtend.on("request", function(mMessage) {
-		try {
-			LogIfDebug("Auto extend callback");
-			switch(mMessage.activity.completed) {
-				case true:
-					ConsoleLog("Auto extend create callback");
-					serService.call("luna://com.webos.applicationManager/launch", {
-						id: "com.palmdts.devmode",
-						params: {
-							extend: true
-						}
-					});
-					CreateAutoExtend();
-					break;
-				default:
-					ConsoleLog("Auto extend adopt callback");
-					break;
-			}
-			mMessage.respond({
-				returnValue: true
-			});
-		} catch(eError) {
-			mMessage.respond({
-				errorCode: "1",
-				errorText: eError.message,
-				returnValue: false
-			});
-		}
-	}); 
-	
-	function CreateAutoExtend() {
-		serService.call("luna://com.palm.activitymanager/create", {
-			activity: {
-				name: "MagicRemoteServiceAutoExtend",
-				description: "MagicRemoteService auto extend",
-				type: {
-					background: true,
-					persist: true,
-					explicit: true
-				}, schedule: {
-					interval: "28d00h00m00s"
-				}, callback: {
-					method: "luna://" + strAppId + ".service/extend"
-				}
-			},
-			start: true,
-			replace : true
-		}, function(mMessage) {
-			try {
-				if(mMessage.payload.returnValue) {
-					ConsoleLog("Create auto extend");
-					AdoptAutoExtend();
-				} else {
-					Error("Create auto extend response error [", mMessage.payload.errorText, "]");
-				}
-			} catch(eError) {
-				Error("Create auto extend response error [", eError, "]");
-			}
-		});
-	}
-	var subAutoExtend = null;
-	function AdoptAutoExtend(){
-		subAutoExtend = serService.subscribe("luna://com.palm.activitymanager/adopt", {
-			activityName: "MagicRemoteServiceAutoExtend",
-			wait: true,
-			subscribe: true,
-			detailedEvents: true //WebOS 3
-		});
-		subAutoExtend.on("response", function(mMessage) {
-			try {
-				if(mMessage.payload.returnValue) {
-					switch(mMessage.payload.event) {
-						case undefined:
-							ConsoleLog("Subscribe auto extend");
-							break;
-						case "start":
-							ConsoleLog("Subscribe auto extend start");
-							serService.call("luna://com.webos.applicationManager/launch", {
-								id: "com.palmdts.devmode",
-								params: {
-									extend: true
-								}
-							});
-							serService.call("luna://com.palm.activitymanager/complete", {
-								activityId: mMessage.payload.activityId
-							});
-							break;
-						case "complete":
-							ConsoleLog("Subscribe auto extend complete");
-							CreateAutoExtend();
-							break;
-						default:
-							ConsoleLog("Subscribe auto extend ", mMessage.payload.event);
-							break;
-					}
-				} else {
-					switch(mMessage.payload.errorCode) {
-						case 2:
-							CreateAutoExtend();
-							break;
-						default:
-							Error("Subscribe auto extend response error [", mMessage.payload.errorText, "]");
-							break;
-					}
-
-				}
-			} catch(eError) {
-				Error("Subscribe auto extend response error [", eError, "]");
-			}
-		});
-	}
-	if(subAutoExtend === null) {
-		AdoptAutoExtend();
-	}
-
-} else {
-	serService.call("luna://com.palm.activitymanager/cancel", {
-		activityName: "MagicRemoteServiceAutoExtend"
-	});
-}
-} catch(eError) {
-	Error("General error [", eError, "]");
-}
