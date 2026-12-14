@@ -6,12 +6,16 @@ module.exports = function createBridge(service, cfg, tls, monitor) {
         !/^com\.webos\.app\.hdmi[1-4]$/.test(cfg.inputAppId)) throw new Error("Unpaired");
     let current = null;
     let stopped=()=>{};
+    // webOS may cancel the control subscription before delivering the Stop
+    // request. Only the most recent claimed session on this input can pause it.
+    let lastClaim=null;
+    const networkErrors=new Set(["ENETUNREACH","EHOSTUNREACH","ECONNREFUSED","ETIMEDOUT","ECONNRESET","EPIPE","ENETDOWN","ENETRESET","ECONNABORTED"]);
     const allowed = m => m.payload && m.payload.capability === cfg.capability;
     const reject = m => m.respond({returnValue:false,errorCode:1,errorText:"Session unavailable"});
     function send(c,update) {
         if (!c.sub) return;
         try { c.sub.respond(Object.assign({returnValue:true},update)); }
-        catch (_) { close(c); }
+        catch (_) { close(c,undefined,true); }
     }
     function close(c,reason,retry=false) {
         if (current !== c) return;
@@ -20,7 +24,9 @@ module.exports = function createBridge(service, cfg, tls, monitor) {
         if (c.socket) c.socket.destroy();
         if (c.cancel) { try { c.cancel(); } catch (_) {} }
         if (reason) send(c,{leave:true,reason});
-        if (c.done) c.done(retry);
+        // Keep this notification until the connection ends, including after
+        // the overlay claims its ticket. Each new attempt gets its own socket.
+        if (c.onEnd) c.onEnd(retry,c.activeSince!=null && Date.now()-c.activeSince>=30000);
     }
     function foreground(c,id) {
         if (current !== c || !c.verified) return;
@@ -42,7 +48,7 @@ module.exports = function createBridge(service, cfg, tls, monitor) {
         if (current !== c) return;
         const now = Date.now();
         if ((c.sub && now-c.lastSeen>4000) || now-c.lastPong>6500 || ((!c.sub || !c.target) && now>c.deadline))
-            return close(c,"Session timed out",!c.verified);
+            return close(c,"Session timed out",true);
         if (c.verified) c.socket.write(Buffer.from([0]));
     }
     function open(c) {
@@ -52,8 +58,8 @@ module.exports = function createBridge(service, cfg, tls, monitor) {
         });
         s.setNoDelay(true);
         s.on("error",e=>close(c,"PC unavailable or certificate rejected",
-            !c.verified && !!e && ["ENETUNREACH","EHOSTUNREACH","ECONNREFUSED","ETIMEDOUT","ECONNRESET"].includes(e.code)));
-        s.on("close",()=>close(c,"PC session ended"));
+            !!e && networkErrors.has(e.code)));
+        s.on("close",()=>close(c,"PC session ended",true));
         s.on("secureConnect",()=>{
             if (current!==c || !s.authorized) return close(c,"Unverified PC");
             s.write(Buffer.from([0]));
@@ -77,9 +83,10 @@ module.exports = function createBridge(service, cfg, tls, monitor) {
             }
         });
     }
-    function start(sub,done) {
+    function start(sub,onEnd) {
+        lastClaim=null;
         const now=Date.now();
-        const c=current={sub,done,automatic:!sub,id:sub && sub.payload.session,
+        const c=current={sub,onEnd,automatic:!sub,id:sub && sub.payload.session,
             lastSeen:now,lastPong:now,deadline:now+(sub?45000:8000),next:1};
         c.timer=setInterval(()=>tick(c),1000);
         send(c,{subscribed:true});
@@ -100,20 +107,20 @@ module.exports = function createBridge(service, cfg, tls, monitor) {
         c.sub=m;
         c.id=m.payload.session;
         c.lastSeen=Date.now();
-        const done=c.done;
-        c.done=null;
+        lastClaim=c.id;
         send(c,{subscribed:true,connected:true,target:true});
-        done();
     });
     watch.on("cancel",m=>{
-        if (current && current.sub && current.sub.uniqueToken===m.uniqueToken) close(current);
+        if (current && current.sub && current.sub.uniqueToken===m.uniqueToken) close(current,undefined,true);
     });
     service.register("stop").on("request",m=>{
         if (!allowed(m)) return reject(m);
-        if (current && current.sub && current.id===m.payload.session) {
-            if (current.automatic) stopped();
-            close(current);
+        const intentional=m.payload.userInitiated===true;
+        if (intentional && lastClaim && lastClaim===m.payload.session) {
+            lastClaim=null;
+            stopped();
         }
+        if (current && current.sub && current.id===m.payload.session) close(current,undefined,!intentional);
         m.respond({returnValue:true});
     });
     service.register("frames").on("request",m=>{
@@ -127,6 +134,7 @@ module.exports = function createBridge(service, cfg, tls, monitor) {
         if (frames.length && !active) return invalid();
         const bytes=[];
         if (!active && c.active) bytes.push(2,3,0); // Immediately release any held inputs.
+        if (active && c.activeSince==null) c.activeSince=Date.now();
         c.active=active;
         for (const f of frames) {
             if (!Array.isArray(f) || !f.length || f.length>5 ||
@@ -152,14 +160,15 @@ module.exports = function createBridge(service, cfg, tls, monitor) {
     });
     return {
         onStop(callback) { stopped=callback; },
-        entered(done) {
-            if (current) return done();
-            start(null,done);
+        entered(onEnd) {
+            if (!current) start(null,onEnd);
         },
         left() {
+            lastClaim=null;
             if (current && (current.automatic || current.target)) close(current,"Left PC input");
         },
         disable() {
+            lastClaim=null;
             if (current && current.automatic) close(current,"Automatic HDMI off");
         }
     };

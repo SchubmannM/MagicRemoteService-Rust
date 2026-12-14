@@ -155,6 +155,7 @@ function overlay(ticket){
     assert(batches.at(-1).frames.some(f=>f[0]===5 && f[1]===196));
     press(461);press(461);press(13);
     assert(window.closed && r.stop && r.control.cancelled && r.getAllInputStatus.cancelled);
+    assert.equal(r.stop.parameters.userInitiated,true);
     assert(r["sensor2/getSensorEventData"].cancelled);
     assert.equal(r["sensor2/setSensorInterval"].parameters.interval,1000);
 }
@@ -174,6 +175,7 @@ function overlay(ticket){
     const {start,status,requests:r}=overlay();
     start();status(false);
     assert(r.stop && r.control.cancelled);
+    assert.equal(r.stop.parameters.userInitiated,false);
 }
 {
     const {press,requests:r}=overlay();
@@ -210,6 +212,72 @@ function overlay(ticket){
     assert(!get("pad").hidden);
     r.control.onSuccess({leave:true});
     assert(r.stop && r.control.cancelled);
+}
+// Only deliberate exit actions can pause automatic operation across restarts.
+for (const cause of ["stop","yellow","heldBack","signal","focus","pagehide","timeout"]){
+    const {requests:r,status,press,document,window,timers}=overlay("a".repeat(32));
+    r.control.onSuccess({subscribed:true,connected:true,target:true});
+    status(true);
+    function fire(ms){[...timers.keys()].find(t=>t.ms===ms).fn();}
+    switch (cause) {
+        case "stop": press(461);press(13);break;
+        case "yellow": press(405);break;
+        case "heldBack": document.emit("keydown",{keyCode:461,preventDefault(){}});fire(900);break;
+        case "signal": status(false);break;
+        case "focus": document.hidden=true;document.emit("visibilitychange");fire(1500);break;
+        case "pagehide": window.emit("pagehide");break;
+        case "timeout": press(461);fire(45000);break;
+    }
+    assert.equal(r.stop.parameters.userInitiated,["stop","yellow","heldBack"].includes(cause),cause);
+}
+// Rapidly return to HDMI while a close notification and an unacknowledged
+// batch from the previous session are still pending in the same web app.
+{
+    const first="1".repeat(32), second="2".repeat(32);
+    const {requests:r,context,status,get,document,timers,window}=overlay(first);
+    const old=r.control;
+    old.onSuccess({subscribed:true,connected:true,target:true});
+    status(true);
+    const oldInput=r.getAllInputStatus;
+    context.block=true;
+    context.flush();
+    const oldFrames=r.frames;
+    old.onSuccess({leave:true,reason:"Left PC input"});
+    const closing=[...timers.keys()].find(t=>t.ms===1500);
+    const launch=couchTicket=>document.emit("webOSRelaunch",{detail:{couchTicket}});
+    launch(first);launch("invalid");
+    assert.equal(r.control,old);
+    launch(second);
+    assert.equal(r.control.parameters.ticket,second);
+    assert.notEqual(r.control.parameters.session,old.parameters.session);
+    assert(!timers.has(closing) && !window.closed);
+    assert(get("pad").hidden);
+    context.block=false;
+    r.control.onSuccess({subscribed:true,connected:true,target:true});
+    assert(get("pad").hidden,"do not reuse old HDMI status");
+    status(true);
+    assert.equal(r.frames.parameters.seq,1);
+    oldInput.onSuccess({devices:[]});
+    oldInput.onFailure();
+    old.onSuccess({leave:true});
+    old.onFailure();
+    oldFrames.onFailure();
+    oldFrames.onSuccess({seq:99});
+    closing?.fn();
+    assert(!window.closed && !r.control.cancelled && !get("pad").hidden);
+}
+// The next webOSRelaunch may arrive just before the old leave message.
+{
+    const first="3".repeat(32), second="4".repeat(32);
+    const {requests:r,status,document,window}=overlay(first);
+    const old=r.control;
+    old.onSuccess({subscribed:true,connected:true,target:true});
+    status(true);
+    document.emit("webOSRelaunch",{detail:{couchTicket:second}});
+    assert.equal(r.control,old);
+    old.onSuccess({leave:true,reason:"Left PC input"});
+    assert.equal(r.control.parameters.ticket,second);
+    assert(!window.closed && old.cancelled);
 }
 for (const enable of [true,false]){
     const {requests:r,press}=overlay();

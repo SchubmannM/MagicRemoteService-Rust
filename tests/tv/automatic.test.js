@@ -13,12 +13,13 @@ const storage=new Map([["./config.json",JSON.stringify(cfg)]]);
 const activities=new Map();
 let denied=false;
 function boot(){
+    let now=0;
     const methods={},timers=new Set(),launches=[],sockets=[],requests=[],holds=new Set();
-    function timer(fn,ms){const t={fn,ms};timers.add(t);return t;}
-    function fire(ms){
-        const t=[...timers].find(t=>t.ms===ms);
+    function timer(fn,ms,repeat=false){const t={fn,ms,repeat};timers.add(t);return t;}
+    function fire(ms,repeat=false){
+        const t=[...timers].find(t=>t.ms===ms && t.repeat===repeat);
         assert(t,"missing timer "+ms);
-        if (ms!==20000) timers.delete(t);
+        if (!repeat) timers.delete(t);
         t.fn();
     }
     class Service {
@@ -75,8 +76,8 @@ function boot(){
     };
     function load(file){
         const context={
-            module:{exports:{}},console,Buffer,require:name=>modules[name],
-            setTimeout:timer,setInterval:timer,clearTimeout:t=>timers.delete(t),clearInterval:t=>timers.delete(t)
+            module:{exports:{}},console,Buffer,Date:{now:()=>now},require:name=>modules[name],
+            setTimeout:timer,setInterval:(fn,ms)=>timer(fn,ms,true),clearTimeout:t=>timers.delete(t),clearInterval:t=>timers.delete(t)
         };
         vm.runInNewContext(fs.readFileSync("tv/service/"+file+".js","utf8"),context,{filename:file+".js"});
         return context;
@@ -130,6 +131,8 @@ function boot(){
         return s;
     }
     return {send,requests,sockets,register,fire,verified,holds,timers,launches,
+        advance:ms=>{now+=ms;},
+        cancelControl:()=>methods.control.emit("cancel",{uniqueToken:"mock"}),
         cancel:()=>methods.automatic.emit("cancel",{uniqueToken:"mock"}),
         setup:enable=>send("automatic",{...auth,enable,subscribe:enable})};
 }
@@ -194,7 +197,7 @@ assert.equal(s.saved,"local-key");
 s.authorize();s.change(cfg.inputAppId);
 tv.verified();
 tv.send("control",{...auth,ticket:tv.launches.at(-1)});
-tv.send("stop",auth);
+tv.send("stop",{...auth,userInitiated:true});
 const count=tv.sockets.length;
 const paused=boot();
 const pausedSocket=paused.register();
@@ -219,6 +222,79 @@ resumed.send("resumeHDMI",resume);
 assert.equal(resumed.requests.length,1);
 assert.equal(storage.size,1);
 assert(!boot().requests.length);
+// Disconnect while still on the same input. Exercise the watcher, actual
+// bridge, the webOS callback and the wire-level SSAP parser in one process.
+{
+    const rig=boot();
+    rig.setup(true);
+    let watch=rig.register();
+    watch.authorize();watch.change("home");watch.change(cfg.inputAppId);
+    let seq=0;
+    function claim(){
+        const socket=rig.verified();
+        const credentials={...auth,session:(++seq).toString(16).padStart(32,"0")};
+        const client=rig.send("control",{...credentials,ticket:rig.launches.at(-1)});
+        assert(client[0].target);
+        return {credentials,socket,client};
+    }
+    const first=claim();
+    first.socket.emit("error",{code:"ECONNRESET"});
+    first.socket.emit("close");
+    assert(first.client.at(-1).leave && first.socket.destroyed);
+    assert.equal([...rig.timers].filter(t=>t.ms===5000).length,1);
+    rig.fire(5000);
+    const second=claim();
+    assert.notEqual(rig.launches[0],rig.launches[1]);
+    rig.send("stop",{...first.credentials,userInitiated:true});
+    assert(!second.socket.destroyed,"ignore old overlay stop");
+    second.socket.emit("close");
+    rig.fire(10000);
+    const third=claim();
+    rig.send("stop",{...third.credentials,userInitiated:false});
+    assert(!storage.get("./AutomaticHDMI").endsWith("-paused"));
+    rig.fire(20000);
+    const fourth=claim();
+    watch.message({type:"error",id:3,error:"503 service unavailable"});
+    assert(fourth.socket.destroyed && activities.size===1 && storage.has("./AutomaticHDMI"));
+    assert.equal(storage.get("./SsapClientKey"),"local-key");
+    rig.fire(5000);
+    watch=rig.register();
+    watch.message({type:"error",id:2,payload:{returnValue:false,errorCode:503}});
+    assert.equal(storage.get("./SsapClientKey"),"local-key");
+    rig.fire(10000);
+    watch=rig.register();
+    assert.equal(watch.saved,"local-key");
+    watch.authorize();watch.change(cfg.inputAppId);
+    const recovered=claim();
+    rig.send("frames",{...recovered.credentials,active:true,seq:1,frames:[]});
+    rig.advance(7000);
+    rig.send("frames",{...recovered.credentials,active:true,seq:2,frames:[]});
+    rig.fire(1000,true);
+    assert(recovered.socket.destroyed,"PC stopped answering heartbeats");
+    rig.fire(5000);
+    const stable=claim();
+    rig.send("frames",{...stable.credentials,active:true,seq:1,frames:[]});
+    rig.advance(31000);
+    stable.socket.emit("error",{code:"ETIMEDOUT"});
+    assert([...rig.timers].some(t=>t.ms===5000),"stable control resets retry delay");
+    watch.change("home");
+    assert(![...rig.timers].some(t=>t.ms===5000),"input change cancels retry");
+    watch.change(cfg.inputAppId);
+    rig.sockets.at(-1).emit("error",{code:"CERT_HAS_EXPIRED"});
+    assert(![...rig.timers].some(t=>t.ms===5000),"certificate failure is not a network drop");
+    watch.change("home");watch.change(cfg.inputAppId);
+    const deliberate=claim();
+    rig.cancelControl();
+    assert([...rig.timers].some(t=>t.ms===5000));
+    rig.send("stop",{...deliberate.credentials,userInitiated:true});
+    assert(![...rig.timers].some(t=>t.ms===5000),"delayed deliberate stop cancels pending retry");
+    assert(storage.get("./AutomaticHDMI").endsWith("-paused"));
+    watch.change("home");watch.change(cfg.inputAppId);
+    claim();
+    watch.message({type:"error",id:3,error:"403 forbidden"});
+    assert(!activities.size && !storage.has("./AutomaticHDMI") && !rig.timers.size);
+    rig.setup(false);
+}
 const renewal=resumed.setup(true);
 s=resumed.register();s.authorize();s.change("home");
 assert(renewal[0].returnValue);
@@ -235,11 +311,11 @@ const standalone=manual.register();
 standalone.authorize();
 standalone.change(cfg.inputAppId);
 assert(messages.at(-1).target && !manual.holds.size && !activities.size);
-manual.fire(20000);
+manual.fire(20000,true);
 assert.equal(standalone.sent.at(-1)[0],137);
 standalone.emit("data",Buffer.from([138,0]));
-manual.fire(20000);
+manual.fire(20000,true);
 assert(!peer.destroyed);
-manual.fire(20000);
+manual.fire(20000,true);
 assert(peer.destroyed && standalone.destroyed && messages.at(-1).leave && !manual.timers.size);
 console.log("TV-local SSAP pairing, HDMI, retry, standby recovery, explicit stop and cleanup checks passed.");

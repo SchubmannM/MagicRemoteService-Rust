@@ -69,6 +69,14 @@ function ssap(onApp,fail,interactive) {
         req.destroy();
         if (socket) socket.destroy();
     }
+    // Only confirmed permission failures invalidate pairing. SSAP can return
+    // an error frame or a failed response while services are still starting.
+    function authorizationError(msg,p){
+        const code=Number(p.errorCode ?? msg.errorCode);
+        if (code===401 || code===403) return true;
+        const text=[msg.error,msg.errorText,p.error,p.errorText].filter(v=>typeof v==="string").join(" ");
+        return /\b(?:401|403|unauthori[sz]ed|forbidden|(?:permission|access) denied|insufficient permissions?|invalid client[- ]key|pairing (?:denied|rejected|cancelled))\b/i.test(text);
+    }
     function denied(){
         if (closed) return;
         if (phase==="register" && saved) {
@@ -89,7 +97,9 @@ function ssap(onApp,fail,interactive) {
         }
         function message(msg){
             const p=msg.payload || {};
-            if (msg.type==="error" || p.returnValue===false) return denied();
+            if (msg.type==="error" || p.returnValue===false) {
+                return authorizationError(msg,p)?denied():offline();
+            }
             if (phase==="hello" && msg.type==="hello") {
                 phase="register";
                 const payload={pairingType:"PROMPT",manifest:{permissions:["READ_RUNNING_APPS"]}};
@@ -103,11 +113,12 @@ function ssap(onApp,fail,interactive) {
                 if (typeof next==="string" && next && next!==saved) {
                     try { fs.writeFileSync(keyPath,next,{mode:0o600}); }
                     catch (_) { return fail("Unable to save TV permission",false); }
-                } else if (!saved) return denied();
+                } else if (!saved) return offline();
                 phase="watch";
                 send({type:"subscribe",id:3,uri:"ssap://com.webos.applicationManager/getForegroundAppInfo",payload:{}});
             } else if (phase==="watch" && msg.type==="response" && String(msg.id)==="3") {
-                if (p.subscribed===false || typeof p.appId!=="string") return denied();
+                if (p.subscribed===true && p.appId===undefined) return; // subscription acknowledgement
+                if (p.subscribed===false || typeof p.appId!=="string") return offline();
                 clearTimeout(timeout);
                 if (!heartbeat) heartbeat=setInterval(()=>{
                     if (awaiting) return offline();

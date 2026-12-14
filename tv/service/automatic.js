@@ -58,8 +58,9 @@ module.exports=function automatic(service,cfg,bridge,monitor) {
     }
     function activate(w){
         if (watch!==w || !w.selected || w.paused || w.pending) return;
-        bridge.entered(retry=>{
-            if (!retry || watch!==w || !w.selected || w.pcRetry) return;
+        bridge.entered((retry,stable)=>{
+            if (!retry || watch!==w || !w.selected || w.paused || w.pcRetry) return;
+            if (stable) w.delay=5000;
             w.pcRetry=setTimeout(()=>{w.pcRetry=null;activate(w);},w.delay);
             w.delay=Math.min(w.delay*2,60000);
         });
@@ -171,6 +172,11 @@ module.exports=function automatic(service,cfg,bridge,monitor) {
         ok(m);
     });
     // Preserve the user's explicit stop across transient SSAP disconnects.
-    bridge.onStop(()=>{ if (watch && watch.selected) pause(watch,true); });
+    bridge.onStop(()=>{
+        if (!watch || !watch.selected) return;
+        clearTimeout(watch.pcRetry);
+        watch.pcRetry=null;
+        pause(watch,true);
+    });
     if (savedMode()!=="off") start(null);
 };

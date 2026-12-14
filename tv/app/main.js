@@ -12,9 +12,22 @@ const $=id=>document.getElementById(id);
 const pad=$("pad"), panel=$("panel"), keyboard=$("keyboard");
 const hdmi=cfg.inputId.replace("_"," ");
 const service="luna://"+cfg.appId+".service";
-function request(uri,options) {
+function rawRequest(uri,options) {
     try { return webOS.service.request(uri,options); }
     catch (_) { if (options.onFailure) options.onFailure(); }
+}
+// A relaunch may reuse this document. Never let a late callback from the
+// previous session acknowledge a new batch, restore its signal or close it.
+let generation=0, closeTimer, lastTicket, pendingLaunch;
+function request(uri,options) {
+    const owner=generation;
+    const scoped={...options};
+    for (const key of ["onSuccess","onFailure"]) {
+        if (options[key]) scoped[key]=value=>{
+            if (owner===generation && mode()!=="closed") options[key](value);
+        };
+    }
+    return rawRequest(uri,scoped);
 }
 const state={mode:"home",verified:false,foreground:false,signal:false,visible:!document.hidden,focused:document.hasFocus()};
 let control, setup, input, motion, session, heartbeat, timeout, ackTimer, tipTimer, scheduled, blurTimer;
@@ -46,23 +59,30 @@ function reset() {
     scrolling=residualX=residualY=0;
     queue=[];
 }
-function end(reason) {
+function userStop(){end(undefined,true);}
+function end(reason,userInitiated=false) {
     if (mode()==="closed") return;
     state.mode="closed";
+    const owner=++generation;
     pad.hidden=panel.hidden=true;
     reset();
     clearInterval(heartbeat);
     for (const t of [timeout,ackTimer,tipTimer,scheduled,blurTimer]) clearTimeout(t);
     // A failed Luna request must not prevent the overlay from closing.
     for (const cleanup of [
-        ()=>session && channel("stop",{}), ()=>control?.cancel(), ()=>setup?.cancel(), ()=>input?.cancel(),
+        ()=>session && channel("stop",{userInitiated}), ()=>control?.cancel(), ()=>setup?.cancel(), ()=>input?.cancel(),
         ()=>motion?.stop(), ()=>keyboard.blur(), ()=>cursor(false)
     ]) { try { cleanup(); } catch (_) {} }
+    // The next launch can reach the same document before its leave event.
+    const queued=pendingLaunch;
+    pendingLaunch=null;
+    if (!userInitiated && queued && queued.until>Date.now()) return relaunch(queued.ticket);
     function close(){
+        if (generation!==owner || mode()!=="closed") return;
         if(window.webOSSystem && webOSSystem.close) webOSSystem.close();
         else window.close();
     }
-    if (typeof reason==="string" && reason) {tip(reason);setTimeout(close,1500);}
+    if (typeof reason==="string" && reason) {tip(reason);closeTimer=setTimeout(close,1500);}
     else close();
 }
 
@@ -142,7 +162,7 @@ function pointer() {
     panel.hidden=true;
     pad.hidden=false;
     cursor(true);
-    if (!motion) motion=startMotion(request,move);
+    if (!motion) motion=startMotion(rawRequest,move);
     flush();
 }
 function typing() {
@@ -158,7 +178,7 @@ function actions(){
     state.mode="menu";
     keyboard.blur();
     menu("PC controls","PC input paused. Use the arrows and OK. Back resumes.",[
-        ["Stop and return to TV",()=>end()],
+        ["Stop and return to TV",userStop],
         ["On-screen keyboard",typing],
         ["Steam Big Picture",()=>{pointer();tap(404);}],
         ["Send Escape",()=>{pointer();tap(461);}],
@@ -177,6 +197,7 @@ function beginIfReady(){
 function connect(waitForInput,ticket) {
     if (mode()!=="home") return;
     state.mode="connecting";
+    lastTicket=ticket;
     if (!ticket) menu("Checking PC","Waiting for the paired receiver.",[["Cancel",()=>end()]]);
     else panel.hidden=true;
     deadline(8000);
@@ -248,12 +269,12 @@ keyboard.addEventListener("blur",()=>{if(mode()==="keyboard")pointer();});
 document.addEventListener("keydown",e=>{
     if (mode()==="closed") return;
     const code=e.keyCode;
-    if (code===405) return end();
+    if (code===405) return userStop();
     if (code===461) {
         e.preventDefault();
         if (e.repeat || backTimer) return;
-        if (mode()==="home" || mode()==="connecting" || mode()==="configuring") return end();
-        backTimer=setTimeout(()=>end(),900);
+        if (mode()==="home" || mode()==="connecting" || mode()==="configuring") return userStop();
+        backTimer=setTimeout(userStop,900);
         return;
     }
     if (!panel.hidden) {
@@ -329,8 +350,20 @@ if (cfg.allowWake) home.push(["Wake PC",()=>channel("wake",{},{
     onSuccess:()=>tip("Wake request sent"),onFailure:()=>tip("Wake unavailable")
 })]);
 home.push(["Exit",()=>end()]);
+function relaunch(ticket) {
+    ++generation;
+    clearTimeout(closeTimer);
+    clearTimeout(tipTimer);
+    $("tip").hidden=true;
+    control=setup=input=motion=session=heartbeat=scheduled=null;
+    waiting=seq=0;
+    dirty=releasePending=false;
+    menuKeys.clear();
+    Object.assign(state,{mode:"home",verified:false,foreground:false,signal:false,
+        visible:!document.hidden,focused:document.hasFocus()});
+    connect(true,ticket);
+}
 function claimLaunch(event) {
-    if (mode()!=="home") return;
     let params=event && event.detail;
     if (!params || !params.couchTicket) {
         try {
@@ -338,7 +371,13 @@ function claimLaunch(event) {
             params=JSON.parse(system?.launchParams || "{}");
         } catch (_) { return; }
     }
-    if (/^[a-f0-9]{32}$/.test(params?.couchTicket)) connect(true,params.couchTicket);
+    const ticket=params?.couchTicket;
+    if (!/^[a-f0-9]{32}$/.test(ticket) || ticket===lastTicket) return;
+    if (mode()==="home") return connect(true,ticket);
+    if (mode()==="closed") return relaunch(ticket);
+    // Do not interrupt a running session. An early ticket can be claimed only
+    // when it ends, and still has to pass the service's single-use check.
+    if (session) pendingLaunch={ticket,until:Date.now()+1500};
 }
 document.addEventListener("webOSLaunch",claimLaunch);
 document.addEventListener("webOSRelaunch",claimLaunch);
