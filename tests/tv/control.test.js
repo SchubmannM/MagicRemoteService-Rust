@@ -87,7 +87,8 @@ function element(){
     t.blur=()=>{if(t.focused){t.focused=false;t.emit("blur");}};
     return t;
 }
-function overlay(ticket){
+function overlay(ticket,fault){
+    let config;
     const els={}, requests={}, batches=[], timers=new Map();
     const get=id=>els[id]??=element();
     const document=Object.assign(element(),{createElement:element,getElementById:get,hidden:false,hasFocus:()=>true});
@@ -97,7 +98,15 @@ function overlay(ticket){
     const context=vm.createContext({
         document,window,console,crypto:require("node:crypto").webcrypto,
         setTimeout:schedule,setInterval:schedule,clearTimeout:id=>timers.delete(id),clearInterval:id=>timers.delete(id),
-        XMLHttpRequest:class {open(){} send(){this.responseText=JSON.stringify(cfg);}},
+        XMLHttpRequest:class {
+            open(method,path,async){assert(async);config=this;}
+            send(){
+                if (fault==="read") return this.onerror();
+                if (fault==="throw") throw Error("Permission denied");
+                this.responseText=fault==="invalid"?"{":fault==="unpaired"?"{}":JSON.stringify(cfg);
+                if (fault!=="stall") this.onload();
+            }
+        },
         webOS:{fetchAppRootPath:()=>"",service:{request(uri,r){
             requests[r.method]=r;
             if (r.method==="frames") {
@@ -107,7 +116,15 @@ function overlay(ticket){
             return {cancel(){r.cancelled=true;}};
         }}}
     });
-    for (const file of ["controls","main"]) vm.runInContext(fs.readFileSync("tv/app/"+file+".js","utf8"),context);
+    const html=fs.readFileSync("tv/app/index.html","utf8");
+    const guard=html.match(/<script>([\s\S]*?)<\/script>/)[1];
+    vm.runInContext(guard,context);
+    if (fault==="script") window.emit("error",Error("missing script"));
+    if (fault==="runtime") delete context.webOS;
+    for (const file of ["controls","main"]) {
+        if (fault===file) continue;
+        vm.runInContext(fs.readFileSync("tv/app/"+file+".js","utf8"),context);
+    }
     function press(keyCode){
         const e={keyCode,preventDefault(){}};
         document.emit("keydown",e);
@@ -135,7 +152,34 @@ function overlay(ticket){
         status(true);
         assert(!get("pad").hidden);
     }
-    return {start,status,press,context,requests,batches,timers,get,document,window};
+    return {start,status,press,context,requests,batches,timers,get,document,window,config};
+}
+// Exercise the inline guard before the runtime, external scripts and XHR.
+for (const fault of ["read","invalid","unpaired","throw","runtime","controls","main","script","stall"]) {
+    const {window,config,requests,timers,get}=overlay("a".repeat(32),fault);
+    const fire=ms=>{
+        const timer=[...timers.keys()].find(t=>t.ms===ms);
+        assert(timer,fault+" timer "+ms);
+        timers.delete(timer);timer.fn();
+    };
+    if (fault==="stall" || fault==="main") fire(5000);
+    if (fault==="stall") config.onload(); // late response cannot resurrect the overlay
+    assert(!get("panel").hidden && get("pad").hidden);
+    assert.match(get("heading").text,/couldn.t start/);
+    assert.equal(get("choices").children[0].text,"Close");
+    fire(4000);
+    assert(window.closed && !timers.size && !Object.keys(requests).length);
+}
+for (const key of [461,13]){
+    const {press,window}=overlay(null,"invalid");
+    press(key);
+    assert(window.closed);
+}
+{
+    const {document,config,requests}=overlay(null,"stall");
+    document.emit("webOSRelaunch",{detail:{couchTicket:"b".repeat(32)}});
+    config.onload();
+    assert.equal(requests.control.parameters.ticket,"b".repeat(32));
 }
 {
     const {start,press,context,requests:r,batches,get,window}=overlay();

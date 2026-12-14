@@ -30,6 +30,59 @@ button.selected,button:hover{background:#a4efda;color:#081d20}
     <div id="choices"></div>
 </section>
 <div id="tip" hidden></div>
+<!-- Independent of the packaged scripts and pairing data. A failed startup
+     must never leave an invisible floating app waiting for input. -->
+<script>
+window.couchStartup=(function(){
+    "use strict";
+    let state="loading",timer=setTimeout(fail,5000);
+    function close(){
+        if (state==="ready" || state==="closed") return;
+        state="closed";
+        clearTimeout(timer);
+        try {
+            if (window.webOSSystem && typeof window.webOSSystem.close==="function") {
+                window.webOSSystem.close();
+                return;
+            }
+        } catch (_) {}
+        window.close();
+    }
+    function fail(){
+        if (state!=="loading") return;
+        state="failed";
+        clearTimeout(timer);
+        timer=setTimeout(close,4000);
+        const get=id=>document.getElementById(id);
+        get("pad").hidden=true;
+        get("panel").hidden=false;
+        get("heading").textContent="Couch Remote couldn’t start";
+        get("description").textContent="Check the TV package and pairing files. Closing in 4 seconds. Press Back to exit now.";
+        get("choices").textContent="";
+        const button=document.createElement("button");
+        button.className="selected";
+        button.textContent="Close";
+        button.onclick=close;
+        get("choices").appendChild(button);
+    }
+    document.addEventListener("keydown",event=>{
+        if (state==="ready") return;
+        event.preventDefault();
+        event.stopImmediatePropagation?.();
+        if (event.keyCode===461 || (state==="failed" && event.keyCode===13)) close();
+    },true);
+    window.addEventListener("error",fail,true);
+    return {
+        loading:()=>state==="loading",
+        fail,
+        ready(){
+            if (state!=="loading") return;
+            clearTimeout(timer);
+            state="ready";
+        }
+    };
+})();
+</script>
 <script src="webOSTVjs-1.2.12/webOSTV.js"></script>
 <script src="controls.js"></script>
 <script src="main.js"></script>

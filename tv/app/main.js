@@ -1,17 +1,9 @@
 "use strict";
 
-const root=webOS.fetchAppRootPath();
-const config=new XMLHttpRequest();
-config.open("GET",root+"/config.json",false);
-config.send(null);
-const cfg=JSON.parse(config.responseText);
-if (!/^[a-f0-9]{64}$/.test(cfg.capability) || !/^HDMI_[1-4]$/.test(cfg.inputId) ||
-    cfg.inputAppId!=="com.webos.app.hdmi"+cfg.inputId.slice(-1)) throw new Error("Missing pairing");
-
+const startup=window.couchStartup;
 const $=id=>document.getElementById(id);
 const pad=$("pad"), panel=$("panel"), keyboard=$("keyboard");
-const hdmi=cfg.inputId.replace("_"," ");
-const service="luna://"+cfg.appId+".service";
+let root,cfg,hdmi,service,initialTicket;
 function rawRequest(uri,options) {
     try { return webOS.service.request(uri,options); }
     catch (_) { if (options.onFailure) options.onFailure(); }
@@ -29,7 +21,7 @@ function request(uri,options) {
     }
     return rawRequest(uri,scoped);
 }
-const state={mode:"home",verified:false,foreground:false,signal:false,visible:!document.hidden,focused:document.hasFocus()};
+const state={mode:"loading",verified:false,foreground:false,signal:false,visible:!document.hidden,focused:document.hasFocus()};
 let control, setup, input, motion, session, heartbeat, timeout, ackTimer, tipTimer, scheduled, blurTimer;
 const menuKeys=new Set();
 let items=[], selection=0, queue=[], seq=0, waiting=0, dirty=false, releasePending=false, pressed, backTimer;
@@ -238,6 +230,7 @@ function connect(waitForInput,ticket) {
 }
 
 function visibility(){
+    if (mode()==="loading") return;
     state.visible=!document.hidden;
     state.focused=document.hasFocus();
     clearTimeout(blurTimer);
@@ -256,7 +249,7 @@ function visibility(){
 document.addEventListener("visibilitychange",visibility);
 window.addEventListener("blur",visibility);
 window.addEventListener("focus",visibility);
-window.addEventListener("pagehide",()=>end());
+window.addEventListener("pagehide",()=>{if(mode()!=="loading")end();});
 keyboard.addEventListener("input",()=>{
     if (mode()==="keyboard") for(let i=0;i<keyboard.value.length;i++){
         const c=keyboard.value.charCodeAt(i);
@@ -267,7 +260,7 @@ keyboard.addEventListener("input",()=>{
 keyboard.addEventListener("blur",()=>{if(mode()==="keyboard")pointer();});
 
 document.addEventListener("keydown",e=>{
-    if (mode()==="closed") return;
+    if (mode()==="loading" || mode()==="closed") return;
     const code=e.keyCode;
     if (code===405) return userStop();
     if (code===461) {
@@ -346,10 +339,6 @@ const home=[
     ["Enable automatic HDMI",()=>configureAutomatic(true)],
     ["Disable automatic HDMI",()=>configureAutomatic(false)]
 ];
-if (cfg.allowWake) home.push(["Wake PC",()=>channel("wake",{},{
-    onSuccess:()=>tip("Wake request sent"),onFailure:()=>tip("Wake unavailable")
-})]);
-home.push(["Exit",()=>end()]);
 function relaunch(ticket) {
     ++generation;
     clearTimeout(closeTimer);
@@ -373,6 +362,7 @@ function claimLaunch(event) {
     }
     const ticket=params?.couchTicket;
     if (!/^[a-f0-9]{32}$/.test(ticket) || ticket===lastTicket) return;
+    if (mode()==="loading") {initialTicket=ticket;return;}
     if (mode()==="home") return connect(true,ticket);
     if (mode()==="closed") return relaunch(ticket);
     // Do not interrupt a running session. An early ticket can be claimed only
@@ -381,6 +371,38 @@ function claimLaunch(event) {
 }
 document.addEventListener("webOSLaunch",claimLaunch);
 document.addEventListener("webOSRelaunch",claimLaunch);
-menu("Couch Remote","Enable automatic HDMI once to connect when switching to "+hdmi+". Manual PC mode requires Ctrl + Alt + F9.",home);
-deadline(60000);
-claimLaunch();
+function loadPairing(){
+    if (!startup.loading()) return;
+    try {
+        if (typeof signal!=="function" || typeof enabled!=="function" || typeof captureKeys!=="function" ||
+            typeof startMotion!=="function" || typeof webOS.service.request!=="function" ||
+            typeof crypto.getRandomValues!=="function") throw new Error("Missing runtime");
+        root=webOS.fetchAppRootPath();
+        const config=new XMLHttpRequest();
+        config.open("GET",root+"/config.json",true);
+        config.onerror=config.onabort=config.ontimeout=startup.fail;
+        config.onload=()=>{
+            if (!startup.loading()) return;
+            try {
+                const data=JSON.parse(config.responseText);
+                if (config.status>=400 || data.appId!=="org.mrsremote.couch" ||
+                    !/^[a-f0-9]{64}$/.test(data.capability) || !/^HDMI_[1-4]$/.test(data.inputId) ||
+                    data.inputAppId!=="com.webos.app.hdmi"+data.inputId.slice(-1)) throw new Error("Missing pairing");
+                cfg=data;
+                hdmi=cfg.inputId.replace("_"," ");
+                service="luna://"+cfg.appId+".service";
+                if (cfg.allowWake) home.push(["Wake PC",()=>channel("wake",{},{
+                    onSuccess:()=>tip("Wake request sent"),onFailure:()=>tip("Wake unavailable")
+                })]);
+                home.push(["Exit",()=>end()]);
+                menu("Couch Remote","Enable automatic HDMI once to connect when switching to "+hdmi+". Manual PC mode requires Ctrl + Alt + F9.",home);
+                Object.assign(state,{mode:"home",focused:document.hasFocus(),visible:!document.hidden});
+                deadline(60000);
+                claimLaunch(initialTicket?{detail:{couchTicket:initialTicket}}:undefined);
+                startup.ready();
+            } catch (_) { startup.fail(); }
+        };
+        config.send(null);
+    } catch (_) { startup.fail(); }
+}
+loadPairing();

@@ -6,13 +6,18 @@ const fs=require("node:fs");
 const crypto=require("node:crypto");
 const {EventEmitter}=require("node:events");
 const vm=require("node:vm");
-const cfg={appId:"org.mrsremote.couch",inputAppId:"com.webos.app.hdmi2",
+const cfg={inputId:"HDMI_2",appId:"org.mrsremote.couch",inputAppId:"com.webos.app.hdmi2",
     capability:"3".repeat(64),ca:"test",key:"test",cert:"test",ip:"10.1.1.1",port:41230};
 const auth={capability:cfg.capability,session:"1".repeat(32)};
 const storage=new Map([["./config.json",JSON.stringify(cfg)]]);
 const activities=new Map();
 let denied=false;
-function boot(){
+function boot(initialSignal=true,denyLaunch=false){
+    const inputs=[];
+    function signal(live,extra={}){
+        const device={id:cfg.inputId,appId:cfg.inputAppId,activate:true,connected:true,hdmiSignalExist:live,...extra};
+        inputs.at(-1).emit("response",{payload:{returnValue:true,devices:[device]}});
+    }
     let now=0;
     const methods={},timers=new Set(),launches=[],sockets=[],requests=[],holds=new Set();
     function timer(fn,ms,repeat=false){const t={fn,ms,repeat};timers.add(t);return t;}
@@ -30,6 +35,19 @@ function boot(){
             };
         }
         register(name){return methods[name]=new EventEmitter();}
+        subscribe(uri,p){
+            assert.equal(uri,"luna://com.webos.service.eim/getAllInputStatus");
+            assert.equal(p.subscribe,true);
+            const sub=new EventEmitter();
+            inputs.push(sub);
+            sub.cancel=()=>{sub.cancelled=true;};
+            sub.on=(name,fn)=>{
+                EventEmitter.prototype.on.call(sub,name,fn);
+                if (name==="response" && initialSignal!==null) signal(initialSignal);
+                return sub;
+            };
+            return sub;
+        }
         call(uri,p,cb){
             const reply=(data={})=>cb({payload:{returnValue:true,...data}});
             if (uri.endsWith("/create")){
@@ -44,6 +62,7 @@ function boot(){
             } else if (uri.endsWith("/launch")) {
                 assert.equal(p.id,cfg.appId);
                 launches.push(p.params.couchTicket);
+                if (denyLaunch) return reply({returnValue:false});
             } else throw Error("Unexpected Luna call "+uri);
             reply();
         }
@@ -130,7 +149,7 @@ function boot(){
         s.emit("data",Buffer.from([0]));
         return s;
     }
-    return {send,requests,sockets,register,fire,verified,holds,timers,launches,
+    return {send,requests,sockets,register,fire,verified,holds,timers,launches,inputs,signal,
         advance:ms=>{now+=ms;},
         cancelControl:()=>methods.control.emit("cancel",{uniqueToken:"mock"}),
         cancel:()=>methods.automatic.emit("cancel",{uniqueToken:"mock"}),
@@ -235,6 +254,7 @@ assert(!boot().requests.length);
         const credentials={...auth,session:(++seq).toString(16).padStart(32,"0")};
         const client=rig.send("control",{...credentials,ticket:rig.launches.at(-1)});
         assert(client[0].target);
+        assert.equal(rig.send("frames",{...credentials,active:true,seq:1,frames:[]})[0].seq,1);
         return {credentials,socket,client};
     }
     const first=claim();
@@ -266,14 +286,12 @@ assert(!boot().requests.length);
     assert.equal(watch.saved,"local-key");
     watch.authorize();watch.change(cfg.inputAppId);
     const recovered=claim();
-    rig.send("frames",{...recovered.credentials,active:true,seq:1,frames:[]});
     rig.advance(7000);
     rig.send("frames",{...recovered.credentials,active:true,seq:2,frames:[]});
     rig.fire(1000,true);
     assert(recovered.socket.destroyed,"PC stopped answering heartbeats");
     rig.fire(5000);
     const stable=claim();
-    rig.send("frames",{...stable.credentials,active:true,seq:1,frames:[]});
     rig.advance(31000);
     stable.socket.emit("error",{code:"ETIMEDOUT"});
     assert([...rig.timers].some(t=>t.ms===5000),"stable control resets retry delay");
@@ -293,6 +311,87 @@ assert(!boot().requests.length);
     claim();
     watch.message({type:"error",id:3,error:"403 forbidden"});
     assert(!activities.size && !storage.has("./AutomaticHDMI") && !rig.timers.size);
+    rig.setup(false);
+}
+// EIM must report the paired port live before a PC connection or overlay.
+{
+    const rig=boot(false);
+    rig.setup(true);
+    const feed=rig.register();
+    feed.authorize();feed.change("home");feed.change(cfg.inputAppId);
+    rig.signal(true,{id:"HDMI_3"});
+    rig.signal(true,{appId:"com.webos.app.hdmi1"});
+    rig.signal(true,{activate:false});
+    rig.signal(true,{connected:false});
+    rig.signal(undefined);
+    assert.equal(rig.sockets.length,0);
+    rig.signal(true);
+    const pending=rig.sockets.at(-1);
+    rig.signal(false);
+    rig.verified();
+    assert(pending.destroyed && !rig.launches.length);
+    rig.signal(true);
+    const peer=rig.verified();
+    rig.send("control",{...auth,ticket:rig.launches.at(-1)});
+    rig.send("frames",{...auth,active:true,seq:1,frames:[]});
+    rig.signal(false);
+    assert(peer.destroyed);
+    assert(![...rig.timers].some(t=>!t.repeat));
+    rig.signal(true);
+    // Two overlays fail before any active input report. No third pop-up.
+    for (let i=0;i<2;i++){
+        rig.verified();
+        const claim=rig.send("control",{...auth,ticket:rig.launches.at(-1)});
+        assert(claim[0].connected);
+        rig.send("frames",{...auth,active:false,seq:1,frames:[]});
+        rig.send("stop",{...auth,userInitiated:false});
+        if (!i) rig.fire(5000);
+    }
+    const before=rig.sockets.length;
+    rig.signal(true);
+    feed.change(cfg.inputAppId);
+    assert.equal(rig.launches.length,3);
+    assert.equal(rig.sockets.length,before);
+    assert(rig.inputs.at(-1).cancelled && ![...rig.timers].some(t=>!t.repeat));
+    feed.change("home");feed.change(cfg.inputAppId);
+    rig.signal(true);
+    assert.equal(rig.sockets.length,before+1);
+    rig.setup(false);
+    assert(!rig.timers.size && rig.inputs.every(x=>x.cancelled));
+}
+{
+    const rig=boot(null);
+    rig.setup(true);
+    const feed=rig.register();
+    feed.authorize();feed.change("home");feed.change(cfg.inputAppId);
+    const first=rig.inputs.at(-1);
+    rig.fire(5000);
+    assert(first.cancelled && !rig.sockets.length);
+    rig.fire(5000);
+    rig.inputs.at(-1).emit("response",{payload:{returnValue:false}});
+    assert(!rig.launches.length && !rig.sockets.length);
+    feed.change("home");
+    rig.signal(true);
+    assert(!rig.sockets.length && ![...rig.timers].some(t=>!t.repeat));
+    rig.setup(false);
+}
+// Silent PC connection failures leave both visible attempts available.
+// A webOS launch denial consumes one attempt even if no overlay can start.
+{
+    const rig=boot(true,true);
+    rig.setup(true);
+    const feed=rig.register();
+    feed.authorize();feed.change("home");feed.change(cfg.inputAppId);
+    for (const delay of [5000,10000,20000]) {
+        rig.sockets.at(-1).emit("error",{code:"ECONNREFUSED"});
+        rig.fire(delay);
+    }
+    assert.equal(rig.launches.length,0);
+    assert(rig.verified().destroyed);
+    rig.fire(40000);
+    assert(rig.verified().destroyed);
+    assert.equal(rig.launches.length,2);
+    assert(rig.inputs.at(-1).cancelled && ![...rig.timers].some(t=>!t.repeat));
     rig.setup(false);
 }
 const renewal=resumed.setup(true);

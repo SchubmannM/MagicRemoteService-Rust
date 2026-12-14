@@ -8,6 +8,7 @@ module.exports=function automatic(service,cfg,bridge,monitor) {
     const name="CouchRemoteHDMIWatch";
     const marker="./AutomaticHDMI";
     const token=require("crypto").createHmac("sha256",cfg.capability).update(name).digest("hex");
+    const maxFailedLaunches=2;
     let watch=null, busy=false, configuring=null;
     const ok=m=>m.respond({returnValue:true});
     const fail=(m,reason)=>m.respond({returnValue:false,errorCode:1,errorText:reason||"Automatic HDMI unavailable"});
@@ -52,14 +53,70 @@ module.exports=function automatic(service,cfg,bridge,monitor) {
         if (!w) return;
         clearTimeout(w.retry);
         clearTimeout(w.pcRetry);
+        unwatchSignal(w);
         if (w.unsubscribe) w.unsubscribe();
         bridge.disable();
         release(w.activity);
     }
+    function unwatchSignal(w){
+        const sub=w.input;
+        w.input=null;
+        w.signal=false;
+        clearTimeout(w.inputTimer);
+        if (sub) { try { sub.cancel(); } catch (_) {} }
+    }
+    function watchSignal(w){
+        if (watch!==w || !w.selected || w.paused || w.input || w.failures>=maxFailedLaunches) return;
+        // EIM is public on the C6. Wait for a positive signal on the actual
+        // paired port. A foreground HDMI app can be showing "No signal".
+        let sub;
+        function unavailable(){
+            if (watch!==w || w.input!==sub) return;
+            unwatchSignal(w);
+            clearTimeout(w.pcRetry);
+            w.pcRetry=null;
+            bridge.disable("HDMI status unavailable");
+            w.inputTimer=setTimeout(()=>watchSignal(w),w.inputDelay);
+            w.inputDelay=Math.min(w.inputDelay*2,60000);
+        }
+        try {
+            sub=w.input=service.subscribe("luna://com.webos.service.eim/getAllInputStatus",{subscribe:true});
+            w.inputTimer=setTimeout(unavailable,5000);
+            sub.on("response",m=>{
+                if (watch!==w || w.input!==sub) return;
+                const p=m.payload || {};
+                if (p.returnValue===false || p.subscribed===false) return unavailable();
+                if (!Array.isArray(p.devices)) return;
+                clearTimeout(w.inputTimer);
+                w.inputDelay=5000;
+                const live=p.devices.some(d=>d && d.id===cfg.inputId && d.activate===true &&
+                    d.connected!==false && d.hdmiSignalExist===true && (!d.appId || d.appId===cfg.inputAppId));
+                if (live===w.signal) return;
+                w.signal=live;
+                if (live) activate(w);
+                else {
+                    clearTimeout(w.pcRetry);
+                    w.pcRetry=null;
+                    bridge.disable("HDMI signal lost");
+                }
+            });
+        } catch (_) {
+            sub=w.input;
+            unavailable();
+        }
+    }
     function activate(w){
-        if (watch!==w || !w.selected || w.paused || w.pending) return;
-        bridge.entered((retry,stable)=>{
-            if (!retry || watch!==w || !w.selected || w.paused || w.pcRetry) return;
+        if (watch!==w || !w.selected || !w.signal || w.paused || w.pending || w.failures>=maxFailedLaunches) return;
+        bridge.entered(({retry,stable,launched,controlled})=>{
+            if (watch!==w || !w.selected) return;
+            // Do not charge a sleeping PC or a failed TLS handshake against
+            // the visible launch budget. A usable session resets the budget.
+            if (controlled) w.failures=0;
+            else if (launched && ++w.failures>=maxFailedLaunches) {
+                unwatchSignal(w);
+                return;
+            }
+            if (!retry || !w.signal || w.paused || w.pcRetry) return;
             if (stable) w.delay=5000;
             w.pcRetry=setTimeout(()=>{w.pcRetry=null;activate(w);},w.delay);
             w.delay=Math.min(w.delay*2,60000);
@@ -73,8 +130,10 @@ module.exports=function automatic(service,cfg,bridge,monitor) {
         w.selected=selected;
         clearTimeout(w.pcRetry);
         w.pcRetry=null;
-        w.delay=5000;
+        w.delay=w.inputDelay=5000;
         if (!selected) {
+            w.failures=0;
+            unwatchSignal(w);
             pause(w,false);
             bridge.left();
         }
@@ -100,7 +159,7 @@ module.exports=function automatic(service,cfg,bridge,monitor) {
                 configuring=null;
                 ok(request);
             });
-        } else if (selected) activate(w);
+        } else if (selected) watchSignal(w);
     }
     function abort(w,reason) {
         if (watch!==w) return;
@@ -118,6 +177,7 @@ module.exports=function automatic(service,cfg,bridge,monitor) {
         const unsubscribe=monitor(id=>changed(w,id),(reason,retry)=>{
             if (watch!==w) return;
             w.selected=undefined;
+            unwatchSignal(w);
             clearTimeout(w.pcRetry);
             w.pcRetry=null;
             bridge.disable();
@@ -129,7 +189,7 @@ module.exports=function automatic(service,cfg,bridge,monitor) {
         else unsubscribe();
     }
     function start(pending){
-        const w=watch={pending,backoff:5000,paused:!pending && savedMode()==="paused"};
+        const w=watch={pending,backoff:5000,signal:false,failures:0,paused:!pending && savedMode()==="paused"};
         service.activityManager.create("CouchRemoteHDMIListener",activity=>{
             if (watch!==w) return release(activity);
             if (!activity) return abort(w,"TV declined the HDMI listener");
@@ -176,6 +236,7 @@ module.exports=function automatic(service,cfg,bridge,monitor) {
         if (!watch || !watch.selected) return;
         clearTimeout(watch.pcRetry);
         watch.pcRetry=null;
+        unwatchSignal(watch);
         pause(watch,true);
     });
     if (savedMode()!=="off") start(null);

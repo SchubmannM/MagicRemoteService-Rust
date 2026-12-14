@@ -19,7 +19,7 @@ Automatic mode treats the paired TV as a trusted input device while your Windows
 
 1. In `CouchRemote.ps1`, select **Enable at sign-in** and confirm. This creates a [current-user Startup shortcut](https://support.microsoft.com/en-us/windows/configure-startup-applications-in-windows-115a420a-0bff-4a6f-90e0-1934c844e473) to the built executable with `run-auto`. Keep that executable in place. Select **Start automatic** for the current sign-in or to try it without enabling startup.
 2. On the TV open Couch Remote once, select **Enable automatic HDMI** and approve the TV access prompt if it appears. The service requests only `READ_RUNNING_APPS`. It waits for the first foreground report before saving automatic mode. Back cancels pending setup.
-3. With the PC signed in and unlocked, switch to the paired HDMI input. The TV authenticates the PC, verifies the foreground input, and only then requests its overlay. A single-use launch ticket ties the overlay to that connection. There is no F9 step or 15-minute cutoff. Switching away closes the connection and releases held inputs. The PC returns to waiting.
+3. With the PC signed in and unlocked, switch to the paired HDMI input. The TV waits for a live signal on that exact port before contacting the PC. It authenticates the PC and verifies the foreground input again before requesting the overlay. A single-use launch ticket ties the overlay to that connection. There is no F9 step or 15-minute cutoff. Switching away closes the connection and releases held inputs. The PC returns to waiting.
 4. **Back → OK** stops the current session until you switch away and back. **Ctrl+Alt+F10** stops the Windows receiver until you start it again or sign in again. Locking Windows drops the connection. If the PC input stays selected, automatic mode can reconnect after unlock. Only deliberate TV stops persist across service restarts.
 5. To revert, select **Disable automatic HDMI** in the TV app, **Remove from startup** in the Windows panel, and **Ctrl+Alt+F10** to exit any running receiver. Removing the shortcut alone affects future sign-ins.
 
@@ -29,7 +29,13 @@ Like [upstream v3.3.1](https://github.com/roko-tech/MagicRemoteService-Rust/blob
 
 Automatic mode holds a [webOS service activity](https://webostv.developer.lge.com/develop/references/webos-service-reference) while listening. It also registers one [persistent recovery activity](https://webostv.developer.lge.com/develop/references/activity-manager) at a one-minute interval. The activity requests no power lock and does not poll HDMI. It lets webOS restart the listener if the service exits. A WebSocket heartbeat detects a silent connection. If SSAP drops, PC control stops and the listener retries after 5, 10, 20, 40 and then 60 seconds. Temporary SSAP errors such as a 503 keep the saved permission and recovery activity. An explicit permission denial or a request to pair again stops automatic monitoring. Enable it again to approve a new pairing.
 
-If the PC is starting, an established connection drops or the overlay loses signal or focus, the TV releases control and retries while the same input stays selected. The delay increases from 5 to 60 seconds and resets after 30 seconds of active control or an input change. Switching away or choosing Stop cancels pending retries. A rejected PC certificate ends the attempt without retrying. Each new session requires a fresh authenticated connection and a fresh HDMI signal check. Rapid input changes can reuse the overlay window, but old input batches and late responses cannot carry over.
+The listener subscribes to `com.webos.service.eim/getAllInputStatus` on the selected input. Automatic control waits for the paired port to report both `activate` and `hdmiSignalExist` as true. If the TV never reports a positive signal, automatic mode stays idle. Losing the signal ends control and cancels any pending PC connection. The listener waits for the signal to return.
+
+If the PC is starting, an established connection drops or the overlay loses focus, the TV retries while the same input stays selected and has a signal. The delay increases from 5 to 60 seconds and resets after 30 seconds of active control or an input change. Switching away or choosing Stop cancels pending retries. A rejected PC certificate ends the attempt without retrying. Each new session requires a fresh authenticated connection and a fresh HDMI signal check. Rapid input changes can reuse the overlay window, but old input batches and late responses cannot carry over.
+
+If the overlay fails to start control twice in a row, the listener stops launching it until you switch away and back. A working session resets this limit. Silent retries while waiting for HDMI status or a PC connection do not count. The count resets if webOS restarts the service.
+
+In both modes, Windows shows a connection notice for five seconds. Control continues after the notice disappears. **Ctrl+Alt+F10** still stops the receiver. Manual approval prompts keep their own countdowns.
 
 If several devices share a soundbar or HDMI switch, the TV reports the common HDMI port. Couch Remote cannot identify the downstream device by that port alone.
 
@@ -63,7 +69,7 @@ Close PC window sends Alt+F4, which may discard work or show a shutdown dialog o
 - SSAP approval, writing the client key and settings, background service lifetime, overlay launch, and actual standby and reboot behavior need a hardware trial. A listening port alone does not establish approval. If automatic setup fails, leave it off. Manual control also requires TV authorization for foreground detection.
 - Forwarding also requires the configured HDMI input, a positive activation report, no explicit signal loss, and a visible, focused overlay. Losing focus suspends input immediately and closes the overlay after 1.5 seconds. Leaving the input ends the session. The service acknowledges batches in order. A lost acknowledgement closes the session. Windows attempts to release held inputs on pause or disconnect.
 - Motion uses LG's [sensor2 API](https://webostv.developer.lge.com/develop/references/magic-remote) with ordinary pointer events as fallback. It requests a faster interval when needed and attempts to restore the previous interval on exit. A crash can prevent restoration. Neither motion behavior nor the on-screen keyboard has been verified on LGMR1 hardware.
-- The package requests owner-only access for both configuration files. Actual file ownership, permissions and overlay behavior depend on the homebrew installer and firmware. If the app or service cannot read its own configuration, stop and check ownership before proceeding.
+- The package requests owner-only access for both configuration files. Actual file ownership, permissions and overlay behavior depend on the homebrew installer and firmware. If the app or service cannot read its own configuration, stop and check ownership before proceeding. The overlay displays a startup error if it cannot load its scripts or pairing data within five seconds. Press **Back** or **OK** to dismiss the error, or wait four seconds for it to close.
 
 ## Local build and verification
 
@@ -78,7 +84,7 @@ node tests/tv/control.test.js
 cargo build --release --locked
 ```
 
-Tests use generated in-memory identities, a simulated SSAP server and webOS activity manager, synthetic TV inputs and a disposable localhost TLS exchange with Node. The exchange never invokes Windows input. The TV regression tests cover order changes between Stop and subscription cancellation, lost PC heartbeats, SSAP interruptions, and relaunch events on either side of the previous close notification. CI checks the source without publishing releases, binaries or credentials.
+Tests use generated in-memory identities, a simulated SSAP server and webOS activity manager, synthetic TV inputs and a disposable localhost TLS exchange with Node. The exchange never invokes Windows input. The TV regression tests cover missing or lost HDMI signals, failed launch limits, unreadable configuration, late startup responses, order changes between Stop and subscription cancellation, lost PC heartbeats, SSAP interruptions, and relaunch events on either side of the previous close notification. CI checks the source without publishing releases, binaries or credentials.
 
 ## Later setup, only when ready
 

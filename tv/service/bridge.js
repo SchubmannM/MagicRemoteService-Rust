@@ -26,7 +26,10 @@ module.exports = function createBridge(service, cfg, tls, monitor) {
         if (reason) send(c,{leave:true,reason});
         // Keep this notification until the connection ends, including after
         // the overlay claims its ticket. Each new attempt gets its own socket.
-        if (c.onEnd) c.onEnd(retry,c.activeSince!=null && Date.now()-c.activeSince>=30000);
+        if (c.onEnd) c.onEnd({
+            retry,launched:!!c.launched,controlled:c.activeSince!=null,
+            stable:c.activeSince!=null && Date.now()-c.activeSince>=30000
+        });
     }
     function foreground(c,id) {
         if (current !== c || !c.verified) return;
@@ -36,11 +39,12 @@ module.exports = function createBridge(service, cfg, tls, monitor) {
             if (c.sub) return send(c,{target:true});
             // Only launch our overlay after the paired PC has answered over
             // mutual TLS and the live foreground subscription confirms HDMI.
+            c.launched=true;
             c.ticket=require("crypto").randomBytes(16).toString("hex");
             c.deadline=Date.now()+8000;
             service.call("luna://com.webos.applicationManager/launch",
                 {id:cfg.appId,params:{couchTicket:c.ticket}},m=>{
-                    if (current===c && !m.payload.returnValue) close(c,"Overlay unavailable");
+                    if (current===c && !m.payload.returnValue) close(c,"Overlay unavailable",true);
                 });
         } else if (c.target || c.automatic) close(c,"Left PC input");
     }
@@ -167,9 +171,9 @@ module.exports = function createBridge(service, cfg, tls, monitor) {
             lastClaim=null;
             if (current && (current.automatic || current.target)) close(current,"Left PC input");
         },
-        disable() {
+        disable(reason="Automatic HDMI off") {
             lastClaim=null;
-            if (current && current.automatic) close(current,"Automatic HDMI off");
+            if (current && current.automatic) close(current,reason);
         }
     };
 };

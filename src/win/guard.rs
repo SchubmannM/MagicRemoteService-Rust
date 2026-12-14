@@ -41,24 +41,35 @@ impl Phase {
     }
 }
 
+const CONNECTION_NOTICE: Duration = Duration::from_secs(5);
+
 /// A monotonic deadline for each stage. Neither traffic nor pressing Arm again can extend it.
 pub struct Permit {
     phase: Phase,
     until: Option<Instant>,
     automatic: bool,
+    notice_until: Option<Instant>,
 }
 impl Permit {
     pub fn new(now: Instant) -> Self {
-        Self { phase: Phase::Locked, until: Some(now + Phase::Locked.limit()), automatic: false }
+        Self { phase: Phase::Locked, until: Some(now + Phase::Locked.limit()), automatic: false, notice_until: None }
     }
     pub fn automatic() -> Self {
-        Self { phase: Phase::Waiting, until: None, automatic: true }
+        Self { phase: Phase::Waiting, until: None, automatic: true, notice_until: None }
     }
     pub fn phase(&self) -> Phase {
         self.phase
     }
     pub fn remaining(&self, now: Instant) -> Duration {
         self.until.map_or(Duration::MAX, |until| until.saturating_duration_since(now))
+    }
+    fn show_notice(&self, now: Instant) -> bool {
+        if self.phase == Phase::Active {
+            self.notice_until.is_some_and(|until| now < until)
+        } else {
+            // The manual approval prompts have their own short timeouts.
+            !self.automatic
+        }
     }
     pub fn advance(&mut self, next: Phase, now: Instant) -> Result<()> {
         if self.remaining(now).is_zero()
@@ -67,6 +78,7 @@ impl Permit {
             return Err("Authorization expired or out of sequence".into());
         }
         self.phase = next;
+        self.notice_until = (next == Phase::Active).then(|| now + CONNECTION_NOTICE);
         self.until = (!self.automatic || next == Phase::Verifying).then(|| now + next.limit());
         Ok(())
     }
@@ -109,13 +121,16 @@ impl Indicator {
     pub fn stopped(&self) -> bool {
         self.stopped
     }
-    pub fn idle(&mut self) {
+    fn hide_notice(&mut self) {
         if !self.title.is_empty() {
             unsafe {
                 ShowWindow(self.hwnd, SW_HIDE);
             }
             self.title.clear();
         }
+    }
+    pub fn idle(&mut self) {
+        self.hide_notice();
         self.next_check = Instant::now();
     }
     pub fn open(automatic: bool) -> Result<Self> {
@@ -184,7 +199,9 @@ impl Indicator {
             }
             self.next_check = now + Duration::from_millis(500);
         }
-        if permit.automatic && permit.phase() != Phase::Active {
+        if !permit.show_notice(now) {
+            // Keep the window handle, message pump, WTS checks and stop hotkey alive.
+            self.hide_notice();
             return Ok(true);
         }
         let label = match permit.phase() {
@@ -231,6 +248,24 @@ impl Drop for Indicator {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn connection_notice_expires_without_ending_control() {
+        let now = Instant::now();
+        for mut p in [Permit::new(now), Permit::automatic()] {
+            if p.phase() == Phase::Locked {
+                assert!(p.show_notice(now));
+                p.advance(Phase::Waiting, now).unwrap();
+            }
+            assert_eq!(p.show_notice(now), !p.automatic);
+            p.advance(Phase::Verifying, now).unwrap();
+            p.advance(Phase::Active, now).unwrap();
+            assert!(p.show_notice(now + Duration::from_secs(4)));
+            assert!(!p.show_notice(now + Duration::from_secs(5)));
+            assert!(!p.show_notice(now + Duration::from_secs(120)));
+            assert_eq!(p.phase(), Phase::Active);
+            assert!(!p.remaining(now + Duration::from_secs(120)).is_zero());
+        }
+    }
     #[test]
     fn console_must_be_local_active_and_unlocked() {
         assert!(is_console_unlocked(1, WTSActive, 1, 1));
