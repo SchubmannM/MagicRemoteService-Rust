@@ -17,7 +17,7 @@ function request(uri,options) {
     catch (_) { if (options.onFailure) options.onFailure(); }
 }
 const state={mode:"home",verified:false,foreground:false,signal:false,visible:!document.hidden,focused:document.hasFocus()};
-let control, input, motion, session, heartbeat, timeout, ackTimer, tipTimer, scheduled, blurTimer;
+let control, setup, input, motion, session, heartbeat, timeout, ackTimer, tipTimer, scheduled, blurTimer;
 const menuKeys=new Set();
 let items=[], selection=0, queue=[], seq=0, waiting=0, dirty=false, releasePending=false, pressed, backTimer;
 let residualX=0,residualY=0, lastPoint=null, scrolling=0, scrollTimer;
@@ -55,7 +55,7 @@ function end(reason) {
     for (const t of [timeout,ackTimer,tipTimer,scheduled,blurTimer]) clearTimeout(t);
     // A failed Luna request must not prevent the overlay from closing.
     for (const cleanup of [
-        ()=>session && channel("stop",{}), ()=>control?.cancel(), ()=>input?.cancel(),
+        ()=>session && channel("stop",{}), ()=>control?.cancel(), ()=>setup?.cancel(), ()=>input?.cancel(),
         ()=>motion?.stop(), ()=>keyboard.blur(), ()=>cursor(false)
     ]) { try { cleanup(); } catch (_) {} }
     function close(){
@@ -223,7 +223,7 @@ function visibility(){
     if (!state.visible || !state.focused) {
         reset();
         if (mode()==="home") blurTimer=setTimeout(()=>end(),1500);
-        if (mode()!=="connecting" && mode()!=="home" && mode()!=="closed"){
+        if (mode()!=="connecting" && mode()!=="home" && mode()!=="closed" && mode()!=="configuring"){
             pad.hidden=true;cursor(false);flush();
             blurTimer=setTimeout(()=>end(),1500);
         }
@@ -312,11 +312,11 @@ pad.addEventListener("wheel",e=>{
 function configureAutomatic(enable) {
     if (mode()!=="home") return;
     state.mode="configuring";
-    menu("Automatic HDMI","Checking TV permissions…",[["Close",()=>end()]]);
-    deadline(12000);
-    channel("automatic",{enable},{
+    menu("Automatic HDMI",enable?"Approve Couch Remote on this TV if prompted.":"Stopping the HDMI listener…",[["Close",()=>end()]]);
+    deadline(45000);
+    setup=channel("automatic",{enable,subscribe:enable},{
         onSuccess:()=>end(enable?"Ready. Switch to "+hdmi+" to start.":"Automatic HDMI disabled"),
-        onFailure:()=>end(enable?"Automatic HDMI unavailable. Try manual control.":"Could not confirm removal")
+        onFailure:e=>end(e?.errorText || (enable?"Automatic HDMI unavailable. Try manual control.":"Could not confirm removal"))
     });
 }
 const home=[

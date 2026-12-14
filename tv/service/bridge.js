@@ -5,6 +5,7 @@ module.exports = function createBridge(service, cfg, tls, monitor) {
     if (!/^[a-f0-9]{64}$/.test(cfg.capability) || !cfg.ca || !cfg.key || !cfg.cert ||
         !/^com\.webos\.app\.hdmi[1-4]$/.test(cfg.inputAppId)) throw new Error("Unpaired");
     let current = null;
+    let stopped=()=>{};
     const allowed = m => m.payload && m.payload.capability === cfg.capability;
     const reject = m => m.respond({returnValue:false,errorCode:1,errorText:"Session unavailable"});
     function send(c,update) {
@@ -12,14 +13,14 @@ module.exports = function createBridge(service, cfg, tls, monitor) {
         try { c.sub.respond(Object.assign({returnValue:true},update)); }
         catch (_) { close(c); }
     }
-    function close(c,reason) {
+    function close(c,reason,retry=false) {
         if (current !== c) return;
         current = null;
         clearInterval(c.timer);
         if (c.socket) c.socket.destroy();
         if (c.cancel) { try { c.cancel(); } catch (_) {} }
         if (reason) send(c,{leave:true,reason});
-        if (c.done) c.done();
+        if (c.done) c.done(retry);
     }
     function foreground(c,id) {
         if (current !== c || !c.verified) return;
@@ -28,7 +29,7 @@ module.exports = function createBridge(service, cfg, tls, monitor) {
             c.target=true;
             if (c.sub) return send(c,{target:true});
             // Only launch our overlay after the paired PC has answered over
-            // mutual TLS and a fresh foreground subscription confirms HDMI.
+            // mutual TLS and the live foreground subscription confirms HDMI.
             c.ticket=require("crypto").randomBytes(16).toString("hex");
             c.deadline=Date.now()+8000;
             service.call("luna://com.webos.applicationManager/launch",
@@ -41,7 +42,7 @@ module.exports = function createBridge(service, cfg, tls, monitor) {
         if (current !== c) return;
         const now = Date.now();
         if ((c.sub && now-c.lastSeen>4000) || now-c.lastPong>6500 || ((!c.sub || !c.target) && now>c.deadline))
-            return close(c,"Session timed out");
+            return close(c,"Session timed out",!c.verified);
         if (c.verified) c.socket.write(Buffer.from([0]));
     }
     function open(c) {
@@ -50,7 +51,8 @@ module.exports = function createBridge(service, cfg, tls, monitor) {
             minVersion:"TLSv1.2",rejectUnauthorized:true
         });
         s.setNoDelay(true);
-        s.on("error",()=>close(c,"PC unavailable or certificate rejected"));
+        s.on("error",e=>close(c,"PC unavailable or certificate rejected",
+            !c.verified && !!e && ["ENETUNREACH","EHOSTUNREACH","ECONNREFUSED","ETIMEDOUT","ECONNRESET"].includes(e.code)));
         s.on("close",()=>close(c,"PC session ended"));
         s.on("secureConnect",()=>{
             if (current!==c || !s.authorized) return close(c,"Unverified PC");
@@ -108,7 +110,10 @@ module.exports = function createBridge(service, cfg, tls, monitor) {
     });
     service.register("stop").on("request",m=>{
         if (!allowed(m)) return reject(m);
-        if (current && current.id===m.payload.session) close(current);
+        if (current && current.sub && current.id===m.payload.session) {
+            if (current.automatic) stopped();
+            close(current);
+        }
         m.respond({returnValue:true});
     });
     service.register("frames").on("request",m=>{
@@ -146,6 +151,7 @@ module.exports = function createBridge(service, cfg, tls, monitor) {
         });
     });
     return {
+        onStop(callback) { stopped=callback; },
         entered(done) {
             if (current) return done();
             start(null,done);

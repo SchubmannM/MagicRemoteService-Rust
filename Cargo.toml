@@ -1,6 +1,6 @@
 [package]
 name = "magic-remote-service"
-version = "4.2.0"
+version = "4.3.0"
 edition = "2021"
 rust-version = "1.95"
 description = "Per-user Magic Remote receiver and offline webOS packager"

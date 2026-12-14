@@ -7,104 +7,140 @@ const Crypto = require("crypto");
 const cfg = JSON.parse(fs.readFileSync("./config.json", "utf8"));
 const service = new Service(cfg.appId + ".service");
 
-// Prefer the OS subscription if allowed. Some TVs allow only the local SSAP API.
-// The fallback never leaves loopback, and its socket is owned by this one session.
-function monitor(onApp, onFailure) {
-    let closed = false, fallback = false, local, cancelSocket;
-    let timer = setTimeout(useSSAP, 2000);
-    function useSSAP() {
-        if (closed || fallback) return;
-        fallback = true;
-        clearTimeout(timer);
+// One TV-local SSAP subscription serves both the automatic watcher and the
+// current overlay. Never infer foreground from the presence of an HDMI signal.
+const listeners=new Set();
+let connection=null;
+function monitor(onApp,onFailure,interactive=true) {
+    const listener={onApp,onFailure};
+    listeners.add(listener);
+    if (!connection) {
+        const c=connection={};
+        const fail=(reason,retry)=>{
+            if (connection!==c) return;
+            connection=null;
+            const prev=Array.from(listeners);
+            listeners.clear();
+            if (c.cancel) c.cancel();
+            for (const l of prev) l.onFailure(reason,retry);
+        };
         try {
-            if (local) local.cancel();
-            cancelSocket = ssap(onApp, onFailure);
-        } catch (_) { onFailure("TV foreground permission unavailable"); }
-    }
-    try {
-        local = service.subscribe("luna://com.webos.applicationManager/getForegroundAppInfo", {subscribe:true});
-        local.on("response", function(m) {
-            if (closed || fallback) return;
-            const p = m.payload || {};
-            if (!p.returnValue || p.subscribed===false) {
-                if (!timer) return onFailure("TV foreground subscription lost");
-                return useSSAP();
-            }
-            if (typeof p.appId === "string") {
-                clearTimeout(timer);
-                timer=null;
-                onApp(p.appId);
-            }
-        });
-    } catch (_) { useSSAP(); }
-    return function() {
-        closed = true;
-        clearTimeout(timer);
-        if (local && !fallback) local.cancel();
-        if (cancelSocket) cancelSocket();
+            c.cancel=ssap(id=>{
+                if (connection!==c) return;
+                c.id=id;
+                for (const l of Array.from(listeners)) {
+                    if (listeners.has(l)) l.onApp(id);
+                }
+            },fail,interactive);
+            if (connection!==c) c.cancel();
+        } catch (_) { fail("TV connection unavailable",true); }
+    } else if (connection.id!==undefined) onApp(connection.id);
+    return ()=>{
+        if (!listeners.delete(listener) || listeners.size || !connection) return;
+        const old=connection;
+        connection=null;
+        if (old.cancel) old.cancel();
     };
 }
 
-function ssap(onApp, fail) {
-    const key = Crypto.randomBytes(16).toString("base64");
-    const accept = Crypto.createHash("sha1").update(key+"258EAFA5-E914-47DA-95CA-C5AB0DC85B11").digest("base64");
-    let socket, closed = false, pending = Buffer.alloc(0);
-    const req = http.request({
-        host:"127.0.0.1", port:3000, agent:false,
+const keyPath="./SsapClientKey";
+function ssap(onApp,fail,interactive) {
+    let saved="";
+    if (fs.existsSync(keyPath)) saved=fs.readFileSync(keyPath,"utf8").trim();
+    if (!interactive && !saved) {
+        fail("Enable automatic HDMI again to authorize this TV",false);
+        return ()=>{};
+    }
+    const key=Crypto.randomBytes(16).toString("base64");
+    const accept=Crypto.createHash("sha1").update(key+"258EAFA5-E914-47DA-95CA-C5AB0DC85B11").digest("base64");
+    let socket, closed=false, pending=Buffer.alloc(0), phase="hello", heartbeat, awaiting=false;
+    const req=http.request({
+        host:"127.0.0.1",port:3000,agent:false,
         headers:{Connection:"Upgrade",Upgrade:"websocket",Origin:"file://",
             "Sec-WebSocket-Version":13,"Sec-WebSocket-Key":key}
     });
-    function failed() { if (!closed) fail("TV foreground permission unavailable"); }
-    req.on("error",failed);
-    req.on("response",r=>{ r.resume(); failed(); });
+    function offline(){if (!closed) fail("TV connection lost",true);}
+    const timeout=setTimeout(offline,interactive?35000:12000);
+    function cancel(){
+        if (closed) return;
+        closed=true;
+        clearTimeout(timeout);
+        clearInterval(heartbeat);
+        req.destroy();
+        if (socket) socket.destroy();
+    }
+    function denied(){
+        if (closed) return;
+        if (phase==="register" && saved) {
+            try { fs.unlinkSync(keyPath); } catch (_) {}
+        }
+        fail("TV authorization unavailable. Enable again to pair.",false);
+    }
+    req.on("error",offline);
+    req.on("response",r=>{ r.resume(); offline(); });
     req.on("upgrade",function(res,s,head){
         if (closed) return s.destroy();
-        socket = s;
-        s.on("error",failed);
-        s.on("close",failed);
-        if (res.headers["sec-websocket-accept"] !== accept) return failed();
-        function send(value) {
+        socket=s;
+        s.on("error",offline);
+        s.on("close",offline);
+        if (res.headers["sec-websocket-accept"]!==accept) return offline();
+        function send(value){
             s.write(FrameData(JSON.stringify(value),true,false,false,false,1));
+        }
+        function message(msg){
+            const p=msg.payload || {};
+            if (msg.type==="error" || p.returnValue===false) return denied();
+            if (phase==="hello" && msg.type==="hello") {
+                phase="register";
+                const payload={pairingType:"PROMPT",manifest:{permissions:["READ_RUNNING_APPS"]}};
+                if (saved) payload["client-key"]=saved;
+                send({type:"register",id:2,payload});
+            } else if (phase==="register" && msg.type==="response" && !interactive && p.pairingType==="PROMPT") {
+                // A revoked key must never cause a loop of approval prompts.
+                denied();
+            } else if (phase==="register" && msg.type==="registered") {
+                const next=p["client-key"];
+                if (typeof next==="string" && next && next!==saved) {
+                    try { fs.writeFileSync(keyPath,next,{mode:0o600}); }
+                    catch (_) { return fail("Unable to save TV permission",false); }
+                } else if (!saved) return denied();
+                phase="watch";
+                send({type:"subscribe",id:3,uri:"ssap://com.webos.applicationManager/getForegroundAppInfo",payload:{}});
+            } else if (phase==="watch" && msg.type==="response" && String(msg.id)==="3") {
+                if (p.subscribed===false || typeof p.appId!=="string") return denied();
+                clearTimeout(timeout);
+                if (!heartbeat) heartbeat=setInterval(()=>{
+                    if (awaiting) return offline();
+                    awaiting=true;
+                    s.write(FrameData(Buffer.alloc(0),true,false,false,false,9));
+                },20000);
+                onApp(p.appId);
+            }
         }
         function receive(chunk){
             if (closed) return;
-            if (pending.length + chunk.length > 65536) return failed();
+            if (pending.length+chunk.length>65536) return offline();
             try {
-                pending = UnframeData(Buffer.concat([pending,chunk]), function(frame,fin,r1,r2,r3,op,mask,data){
+                pending=UnframeData(Buffer.concat([pending,chunk]),function(frame,fin,r1,r2,r3,op,mask,data){
                     if (closed) return;
-                    if (!fin || mask || r1 || r2 || r3 || op===8) return failed();
+                    if (!fin || mask || r1 || r2 || r3 || op===8) return offline();
                     if (op===9) return s.write(FrameData(data,true,false,false,false,10));
-                    if (op!==1) return;
-                    const msg=JSON.parse(data.toString("utf8"));
-                    if (msg.type==="hello") {
-                        const payload={pairingType:"PROMPT",manifest:{permissions:["READ_RUNNING_APPS"]}};
-                        if (fs.existsSync("./SsapClientKey")) payload["client-key"]=fs.readFileSync("./SsapClientKey","utf8");
-                        send({type:"register",id:2,payload});
-                    } else if (msg.type==="registered") {
-                        const saved=msg.payload["client-key"];
-                        if (saved) {
-                            try { fs.writeFileSync("./SsapClientKey",saved,{mode:0o600}); }
-                            catch (_) { console.warn("Local TV permission may need renewal next session"); }
-                        }
-                        send({type:"subscribe",id:3,uri:"ssap://com.webos.applicationManager/getForegroundAppInfo",payload:{}});
-                    } else if (msg.type==="response" && String(msg.id)==="3") {
-                        if (msg.payload.subscribed===false || typeof msg.payload.appId!=="string") return failed();
-                        onApp(msg.payload.appId);
-                    } else if (msg.type==="error") failed();
+                    if (op===10) { awaiting=false; return; }
+                    if (op===1) message(JSON.parse(data.toString("utf8")));
                 });
-            } catch (_) { failed(); }
+            } catch (_) { offline(); }
         }
         s.on("data",receive);
         send({type:"hello",id:1,payload:{deviceType:"tv",deviceOS:"webOS",appId:cfg.appId,appName:"Couch Remote"}});
         if (head.length) receive(head);
     });
     req.end();
-    return function(){closed=true;req.destroy();if(socket)socket.destroy();};
+    return cancel;
 }
 
-// Register handlers only. Enabling the HDMI trigger requires a TV menu action.
-const bridge=require("./bridge")(service, cfg, require("tls"), monitor);
-require("./automatic")(service,cfg,bridge);
+const bridge=require("./bridge")(service,cfg,require("tls"),monitor);
+require("./automatic")(service,cfg,bridge,monitor);
+
 	// Decodes the complete frames at the start of bufStream and returns what is left: the start of
 	// a frame whose rest comes with the next 'data' event.
 	function UnframeData(bufStream, fCallback) {

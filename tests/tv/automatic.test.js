@@ -1,115 +1,245 @@
 "use strict";
-// Simulate input changes and the OS launching a fresh overlay. No live
-// Activity Manager, network connections, PC input or saved configuration.
+// Simulated webOS, TV loopback SSAP server, TLS peer, storage and clock.
+// Run the packaged service files together, including the actual WebSocket parser.
 const assert=require("node:assert/strict");
+const fs=require("node:fs");
+const crypto=require("node:crypto");
 const {EventEmitter}=require("node:events");
+const vm=require("node:vm");
 const cfg={appId:"org.mrsremote.couch",inputAppId:"com.webos.app.hdmi2",
-    capability:"3".repeat(64),ca:"test",key:"test",cert:"test"};
-const methods={},activities=new Map(),launches=[],sockets=[];
-let foreground="home", denied=false, observer;
-const service={
-    register(name){return methods[name]=new EventEmitter();},
-    call(uri,p,cb){
-        function reply(data={}){cb({payload:{returnValue:true,...data}});}
-        if (uri.endsWith("/getForegroundAppInfo")) return reply({returnValue:!denied,appId:foreground});
-        if (uri.endsWith("/create")){
-            const a=p.activity;
-            assert(!a.schedule && !a.type.power && !a.type.explicit && a.type.persist);
-            assert.equal(a.trigger.where.val,cfg.inputAppId);
-            assert(!JSON.stringify(a).includes(cfg.capability));
-            activities.set(a.name,a);
-            return reply();
-        }
-        if (uri.endsWith("/cancel")) {
-            return reply(activities.delete(p.activityName)?{}:{returnValue:false,errorCode:2});
-        }
-        if (uri.endsWith("/launch")){
-            launches.push(p);
-            return reply();
-        }
-        throw Error("Unexpected call "+uri);
+    capability:"3".repeat(64),ca:"test",key:"test",cert:"test",ip:"10.1.1.1",port:41230};
+const auth={capability:cfg.capability,session:"1".repeat(32)};
+const storage=new Map([["./config.json",JSON.stringify(cfg)]]);
+const activities=new Map();
+let denied=false;
+function boot(){
+    const methods={},timers=new Set(),launches=[],sockets=[],requests=[],holds=new Set();
+    function timer(fn,ms){const t={fn,ms};timers.add(t);return t;}
+    function fire(ms){
+        const t=[...timers].find(t=>t.ms===ms);
+        assert(t,"missing timer "+ms);
+        if (ms!==20000) timers.delete(t);
+        t.fn();
     }
-};
-const bridge=require("../../tv/service/bridge")(service,cfg,{
-    connect(){
-        const s=Object.assign(new EventEmitter(),{
-            authorized:true,setNoDelay(){},write(){return true;},destroy(){this.destroyed=true;}
+    class Service {
+        constructor(){
+            this.activityManager={
+                create(name,fn){holds.add(name);fn({name});},
+                complete(activity,fn){holds.delete(activity.name);fn();}
+            };
+        }
+        register(name){return methods[name]=new EventEmitter();}
+        call(uri,p,cb){
+            const reply=(data={})=>cb({payload:{returnValue:true,...data}});
+            if (uri.endsWith("/create")){
+                const a=p.activity;
+                assert(a.type.persist && a.type.power===false);
+                assert(!a.trigger && a.schedule.interval==="00d00h01m00s");
+                assert(!JSON.stringify(a).includes(cfg.capability));
+                if (denied) return reply({returnValue:false});
+                activities.set(a.name,a);
+            } else if (uri.endsWith("/cancel")){
+                if (!activities.delete(p.activityName)) return reply({returnValue:false,errorCode:2});
+            } else if (uri.endsWith("/launch")) {
+                assert.equal(p.id,cfg.appId);
+                launches.push(p.params.couchTicket);
+            } else throw Error("Unexpected Luna call "+uri);
+            reply();
+        }
+    }
+    function socket(){
+        return Object.assign(new EventEmitter(),{
+            sent:[],authorized:true,setNoDelay(){},destroy(){this.destroyed=true;},
+            write(data){this.sent.push(Buffer.from(data));return true;}
         });
-        sockets.push(s);
+    }
+    const modules={
+        "webos-service":Service,crypto,
+        fs:{
+            existsSync:path=>storage.has(path),
+            readFileSync(path){if (!storage.has(path)) throw Error("missing");return storage.get(path);},
+            writeFileSync(path,data,opts){assert.equal(opts.mode,0o600);storage.set(path,data);},
+            unlinkSync(path){if (!storage.delete(path))throw Object.assign(Error(),{code:"ENOENT"});}
+        },
+        http:{request(options){
+            assert.equal(options.host,"127.0.0.1");
+            assert.equal(options.port,3000);
+            const req=Object.assign(socket(),{options,end(){}});
+            requests.push(req);
+            return req;
+        }},
+        tls:{connect(options){
+            assert(options.rejectUnauthorized && options.host===cfg.ip);
+            const s=socket();sockets.push(s);return s;
+        }}
+    };
+    function load(file){
+        const context={
+            module:{exports:{}},console,Buffer,require:name=>modules[name],
+            setTimeout:timer,setInterval:timer,clearTimeout:t=>timers.delete(t),clearInterval:t=>timers.delete(t)
+        };
+        vm.runInNewContext(fs.readFileSync("tv/service/"+file+".js","utf8"),context,{filename:file+".js"});
+        return context;
+    }
+    for (const name of ["bridge","automatic"]) modules["./"+name]=load(name).module.exports;
+    const context=load("service");
+    function send(name,payload){
+        const responses=[];
+        methods[name].emit("request",{payload,isSubscription:name==="control" || payload.subscribe===true,uniqueToken:"mock",respond:r=>responses.push(r)});
+        return responses;
+    }
+    function register(){
+        const req=requests.at(-1),s=socket();
+        assert(req && !req.destroyed);
+        const accept=crypto.createHash("sha1").update(req.options.headers["Sec-WebSocket-Key"]+
+            "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").digest("base64");
+        req.emit("upgrade",{headers:{"sec-websocket-accept":accept}},s,Buffer.alloc(0));
+        s.message=value=>{
+            const b=Buffer.from(JSON.stringify(value));
+            assert(b.length<126);
+            s.emit("data",Buffer.from([129,b.length]));
+            s.emit("data",b);
+        };
+        const read=()=>{
+            let msg;
+            context.UnframeData(s.sent.shift(),(f,fin,r1,r2,r3,op,mask,data)=>{
+                assert(mask);
+                msg=JSON.parse(context.Unmask(mask,data).toString());
+            });
+            return msg;
+        };
+        assert.equal(read().type,"hello");
+        s.message({type:"hello"});
+        const reg=read();
+        assert.equal(reg.type,"register");
+        assert.deepEqual(reg.payload.manifest.permissions,["READ_RUNNING_APPS"]);
+        s.saved=reg.payload["client-key"];
+        s.authorize=()=>{
+            s.message({type:"registered",payload:{"client-key":"local-key"}});
+            const request=read();
+            assert.equal(request.type,"subscribe");
+            assert.equal(request.uri,"ssap://com.webos.applicationManager/getForegroundAppInfo");
+        };
+        s.change=appId=>s.message({type:"response",id:"3",payload:{appId}});
         return s;
     }
-},onApp=>{observer=onApp;onApp(foreground);return ()=>{};});
-require("../../tv/service/automatic")(service,cfg,bridge);
-const send=(name,payload)=>{
-    const responses=[];
-    methods[name].emit("request",{payload,isSubscription:true,uniqueToken:"mock",respond:r=>responses.push(r)});
-    return responses;
-};
-const setup=enable=>send("automatic",{capability:cfg.capability,enable})[0].returnValue;
-function change(id,trigger={returnValue:true,appId:id}){
-    foreground=id;
-    assert.equal(activities.size,1);
-    const [activity]=activities.values();
-    assert.equal(activity.trigger.where.op,id===cfg.inputAppId?"=":"!=");
-    activities.delete(activity.name);
-    return send("hdmiChanged",{...activity.callback.params,$activity:{trigger}});
+    function verified(){
+        const s=sockets.at(-1);
+        s.emit("secureConnect");
+        s.emit("data",Buffer.from([0]));
+        return s;
+    }
+    return {send,requests,sockets,register,fire,verified,holds,timers,launches,
+        cancel:()=>methods.automatic.emit("cancel",{uniqueToken:"mock"}),
+        setup:enable=>send("automatic",{...auth,enable,subscribe:enable})};
 }
-const connect=()=>{
-    const s=sockets.at(-1);
-    s.emit("secureConnect");
-    s.emit("data",Buffer.from([0]));
-    return s;
-};
-try {
-    assert(!activities.size && !sockets.length);
-    assert(!send("automatic",{enable:true})[0].returnValue);
-    assert(!send("hdmiChanged",{enter:true})[0].returnValue);
-    denied=true;
-    assert(!setup(true));
-    assert(!activities.size);
-    denied=false;
-    assert(setup(true));
-    assert(!sockets.length);
-    change(cfg.inputAppId);
-    sockets.at(-1).emit("error");
-    assert(!launches.length);
-    change("home");
-    change(cfg.inputAppId);
-    const pending=sockets.at(-1);
-    change("other");
-    assert(pending.destroyed);
-    pending.emit("data",Buffer.from([0]));
-    assert(!launches.length);
-    const event=change(cfg.inputAppId);
-    assert(!launches.length);
-    const active=connect();
-    assert.equal(launches.length,1);
-    assert.equal(launches[0].id,cfg.appId);
-    const ticket=launches[0].params.couchTicket;
-    const auth={capability:cfg.capability,session:"1".repeat(32)};
-    assert(!send("control",{...auth,ticket:"fake"})[0].returnValue);
-    assert(!send("frames",{...auth,active:true,frames:[],seq:1})[0].returnValue);
-    const client=send("control",{...auth,ticket});
-    assert(client[0].connected && client[0].target && event[0].returnValue);
-    assert(!send("control",{...auth,ticket})[0].returnValue);
-    change("youtube");
-    assert(active.destroyed && client.at(-1).leave);
-    change(cfg.inputAppId);
-    const second=connect();
-    observer("home");
-    assert(second.destroyed);
-    assert(setup(false));
-    assert(!activities.size);
-    foreground="home";
-    assert(setup(true));
-    change(cfg.inputAppId,{returnValue:false,errorCode:2});
-    assert(!activities.size); // A rejected trigger must not loop.
-    foreground="home";
-    assert(setup(true));
-    change(cfg.inputAppId);
-    const third=connect();
-    assert(setup(false));
-    assert(third.destroyed && !activities.size);
-    assert(!send("control",{...auth,ticket})[0].returnValue);
-} finally {bridge.disable();}
-console.log("Automatic HDMI activation, authorization, disconnection and removal checks passed.");
+const tv=boot();
+assert(!tv.requests.length && !tv.holds.size);
+assert(!tv.send("automatic",{enable:true})[0].returnValue);
+assert(!tv.send("resumeHDMI",{})[0].returnValue);
+const abandoned=boot();
+abandoned.setup(true);
+const pendingApproval=abandoned.register();
+abandoned.cancel();
+assert(pendingApproval.destroyed && !abandoned.timers.size && !abandoned.holds.size && !activities.size);
+const refused=tv.setup(true);
+tv.register().message({type:"error"});
+assert(!refused[0].returnValue && !tv.holds.size && !tv.timers.size);
+denied=true;
+const unavailable=tv.setup(true);
+let s=tv.register();
+s.authorize();s.change("home");
+assert(!unavailable[0].returnValue && !activities.size && !tv.holds.size);
+denied=false;
+const setup=tv.setup(true);
+s=tv.register();s.authorize();
+assert(!activities.size && !setup.length);
+s.change("home");
+assert(setup[0].returnValue && activities.size===1 && tv.holds.size===1);
+const resume=[...activities.values()][0].callback.params;
+tv.send("resumeHDMI",resume);
+assert.equal(tv.requests.length,3);
+s.change("other");
+assert(!tv.sockets.length);
+s.change(cfg.inputAppId);
+tv.sockets.at(-1).emit("error",{code:"ECONNREFUSED"});
+tv.fire(5000);
+const pending=tv.sockets.at(-1);
+s.change("youtube");
+assert(pending.destroyed);
+tv.verified();
+assert(!tv.launches.length);
+s.change(cfg.inputAppId);
+s.change(cfg.inputAppId);
+assert.equal(tv.sockets.length,3);
+const active=tv.verified();
+const ticket=tv.launches.at(-1);
+assert(ticket && tv.launches.length===1 && tv.requests.length===3);
+assert(!tv.send("control",{...auth,ticket:"fake"})[0].returnValue);
+assert(!tv.send("frames",{...auth,active:true,frames:[],seq:1})[0].returnValue);
+const client=tv.send("control",{...auth,ticket});
+assert(client[0].connected && client[0].target);
+assert(!tv.send("control",{...auth,ticket})[0].returnValue);
+s.change("home");
+assert(active.destroyed && client.at(-1).leave);
+s.change(cfg.inputAppId);
+const second=tv.verified();
+s.emit("close");
+assert(second.destroyed);
+tv.fire(5000);
+tv.requests.at(-1).emit("error");
+tv.fire(10000);
+s=tv.register();
+assert.equal(s.saved,"local-key");
+s.authorize();s.change(cfg.inputAppId);
+tv.verified();
+tv.send("control",{...auth,ticket:tv.launches.at(-1)});
+tv.send("stop",auth);
+const count=tv.sockets.length;
+const paused=boot();
+const pausedSocket=paused.register();
+pausedSocket.authorize();pausedSocket.change(cfg.inputAppId);
+assert(!paused.sockets.length);
+s.emit("close");
+tv.fire(5000);
+s=tv.register();s.authorize();s.change(cfg.inputAppId);
+assert.equal(tv.sockets.length,count);
+s.change("home");s.change(cfg.inputAppId);
+assert.equal(tv.sockets.length,count+1);
+
+// Simulate a fresh service process after standby using only persisted state.
+const resumed=boot();
+resumed.send("resumeHDMI",resume);
+assert.equal(resumed.requests.length,1);
+s=resumed.register();s.authorize();s.change(cfg.inputAppId);
+const last=resumed.verified();
+assert(resumed.setup(false)[0].returnValue);
+assert(last.destroyed && s.destroyed && !activities.size && !resumed.holds.size && !resumed.timers.size);
+resumed.send("resumeHDMI",resume);
+assert.equal(resumed.requests.length,1);
+assert.equal(storage.size,1);
+assert(!boot().requests.length);
+const renewal=resumed.setup(true);
+s=resumed.register();s.authorize();s.change("home");
+assert(renewal[0].returnValue);
+s.emit("error");resumed.fire(5000);
+s=resumed.register();
+s.message({type:"response",id:2,payload:{pairingType:"PROMPT"}});
+assert(!activities.size && !resumed.timers.size && !resumed.holds.size && !storage.has("./SsapClientKey"));
+// Manual control uses the same public SSAP path but holds no background activity.
+const manual=boot();
+const messages=manual.send("control",auth);
+assert(!manual.requests.length);
+const peer=manual.verified();
+const standalone=manual.register();
+standalone.authorize();
+standalone.change(cfg.inputAppId);
+assert(messages.at(-1).target && !manual.holds.size && !activities.size);
+manual.fire(20000);
+assert.equal(standalone.sent.at(-1)[0],137);
+standalone.emit("data",Buffer.from([138,0]));
+manual.fire(20000);
+assert(!peer.destroyed);
+manual.fire(20000);
+assert(peer.destroyed && standalone.destroyed && messages.at(-1).leave && !manual.timers.size);
+console.log("TV-local SSAP pairing, HDMI, retry, standby recovery, explicit stop and cleanup checks passed.");

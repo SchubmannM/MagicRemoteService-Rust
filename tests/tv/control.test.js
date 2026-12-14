@@ -77,47 +77,6 @@ function testBridge(){
 }
 testBridge();
 
-// Exercise the real service startup and observer with no real TV or network.
-{
-    let monitor,local,attempts=0,stopped=false,failed=false,app;
-    const modules={
-        "webos-service":class {
-            subscribe(uri){assert(uri.endsWith("/getForegroundAppInfo"));
-                return local=Object.assign(new EventEmitter(),{cancel(){stopped=true;}});
-            }
-        },
-        fs:{readFileSync:()=>JSON.stringify(cfg)},tls:{},crypto:require("node:crypto"),
-        http:{request(o){
-            attempts++;
-            assert.equal(o.host,"127.0.0.1");
-            assert.equal(o.port,3000);
-            return Object.assign(new EventEmitter(),{end(){this.emit("error");},destroy(){}});
-        }},
-        "./bridge":(_service,_cfg,_tls,observe)=>{monitor=observe;},
-        "./automatic":()=>{}
-    };
-    vm.runInNewContext(fs.readFileSync("tv/service/service.js","utf8"),
-        {require:name=>modules[name],Buffer,setTimeout,clearTimeout});
-    assert(!local && !attempts);
-    const observe=()=>monitor(id=>{app=id;},()=>{failed=true;});
-    let cancel=observe();
-    local.emit("response",{payload:{returnValue:true,appId:cfg.inputAppId}});
-    assert.equal(app,cfg.inputAppId);
-    cancel();
-    assert(stopped && !attempts);
-    cancel=observe();
-    local.emit("response",{payload:{returnValue:true,appId:cfg.inputAppId}});
-    local.emit("response",{payload:{returnValue:false}});
-    assert(failed && !attempts);
-    cancel();
-    failed=false;
-    cancel=observe();
-    local.emit("response",{payload:{returnValue:false}});
-    assert.equal(attempts,1);
-    assert(failed);
-    cancel();
-}
-
 function element(){
     const t=new EventEmitter();
     t.addEventListener=t.on;
@@ -256,6 +215,9 @@ for (const enable of [true,false]){
     const {requests:r,press}=overlay();
     press(40);press(40);if(!enable)press(40);press(13);
     assert.equal(r.automatic.parameters.enable,enable);
+    assert.equal(r.automatic.parameters.subscribe,enable);
+    press(461);
+    assert(r.automatic.cancelled);
     assert(!r.launch && !r.control);
 }
 require("./automatic.test");

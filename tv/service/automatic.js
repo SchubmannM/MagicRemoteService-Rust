@@ -1,84 +1,176 @@
 "use strict";
 
-// Each trigger is consumed once. Install only the opposite edge before
-// acknowledging a callback, so closing the overlay cannot launch it again.
-module.exports=function automatic(service,cfg,bridge) {
+// A TV-local subscription delivers input changes. The scheduled activity only
+// restores the watcher if webOS has discarded the JS service (e.g. standby).
+module.exports=function automatic(service,cfg,bridge,monitor) {
+    const fs=require("fs");
     const manager="luna://com.palm.activitymanager/";
-    const foreground="luna://com.webos.applicationManager/getForegroundAppInfo";
-    const name=enter=>"CouchRemoteHDMI"+(enter?"Enter":"Leave");
-    const cap=require("crypto").createHmac("sha256",cfg.capability).update("hdmi-activity").digest("hex");
-    let generation=0, disabled=false;
+    const name="CouchRemoteHDMIWatch";
+    const marker="./AutomaticHDMI";
+    const token=require("crypto").createHmac("sha256",cfg.capability).update(name).digest("hex");
+    let watch=null, busy=false, configuring=null;
     const ok=m=>m.respond({returnValue:true});
-    const fail=m=>m.respond({returnValue:false,errorCode:1,errorText:"Automatic HDMI unavailable"});
-    function cancel(enter,done) {
-        service.call(manager+"cancel",{activityName:name(enter)},m=>{
-            const p=m.payload || {};
-            done(p.returnValue===true || p.errorCode===2);
-        });
+    const fail=(m,reason)=>m.respond({returnValue:false,errorCode:1,errorText:reason||"Automatic HDMI unavailable"});
+    function savedMode(){
+        try {
+            const value=fs.readFileSync(marker,"utf8");
+            if (value===token) return "on";
+            if (value===token+"-paused") return "paused";
+        } catch (_) {}
+        return "off";
     }
-    function arm(enter,epoch,done) {
-        const activity={
-            name:name(enter),description:"Couch Remote HDMI input change",
-            type:{background:true,persist:true},
-            trigger:{method:foreground,params:{subscribe:true},unique:true,
-                where:{prop:"appId",op:enter?"=":"!=",val:cfg.inputAppId}},
-            callback:{method:"luna://"+cfg.appId+".service/hdmiChanged",params:{enter,cap}}
-        };
-        service.call(manager+"create",{activity,start:true,replace:true},m=>{
-            if (generation!==epoch || disabled) {
-                if (disabled && m.payload.returnValue) cancel(enter,()=>{});
-                return done(false);
-            }
-            done(m.payload.returnValue===true);
-        });
+    function pause(w,paused){
+        if (w.paused===paused) return;
+        w.paused=paused;
+        try { fs.writeFileSync(marker,paused?token+"-paused":token,{mode:0o600}); }
+        catch (_) { console.warn("Could not save pause state"); }
     }
-    function read(done) {
-        service.call(foreground,{},m=>{
-            const p=m.payload || {};
-            done(p.returnValue===true && typeof p.appId==="string" && p.appId.length ? p.appId:null);
-        });
+    function remove(path) {
+        try { fs.unlinkSync(path); return true; }
+        catch (e) { return e.code==="ENOENT"; }
     }
-    service.register("automatic").on("request",m=>{
-        const p=m.payload;
-        if (!p || p.capability!==cfg.capability || typeof p.enable!=="boolean") return fail(m);
-        const epoch=++generation;
-        disabled=true;
-        bridge.disable();
-        cancel(true,first=>cancel(false,second=>{
-            if (generation!==epoch || !first || !second) return fail(m);
-            if (!p.enable) return ok(m);
-            read(id=>{
-                if (!id || generation!==epoch) return fail(m);
-                disabled=false;
-                arm(id!==cfg.inputAppId,epoch,created=>created?ok(m):fail(m));
+    function cleanup(done) {
+        // Also remove the two input triggers from 4.2 on upgrade.
+        const names=[name,"CouchRemoteHDMIEnter","CouchRemoteHDMILeave"];
+        let success=true;
+        function next(){
+            if (!names.length) return done(success);
+            service.call(manager+"cancel",{activityName:names.shift()},m=>{
+                const p=m.payload || {};
+                if (!p.returnValue && p.errorCode!==2) success=false;
+                next();
             });
-        }));
-    });
-    service.register("hdmiChanged").on("request",m=>{
-        const p=m.payload;
-        if (!p || p.cap!==cap || typeof p.enter!=="boolean" || disabled) return fail(m);
-        const trigger=(p.$activity && p.$activity.trigger) || (m.activity && m.activity.trigger);
-        // webOS also fires on trigger errors. Never restart a failed subscription in a loop.
-        if (trigger && (trigger.returnValue===false || trigger.errorCode)) {
-            bridge.left();
-            return ok(m);
         }
-        const epoch=generation;
-        if (!p.enter) bridge.left();
-        read(id=>{
-            if (!id || epoch!==generation || disabled) return ok(m);
-            const selected=id===cfg.inputAppId;
-            if (!selected) bridge.left();
-            if (selected!==p.enter) {
-                // Stale edge after a fast input change. Only renew a proven
-                // successful event, never an unsupported trigger.
-                if (!trigger || trigger.returnValue!==true || typeof trigger.appId!=="string" ||
-                    (trigger.appId===cfg.inputAppId)!==p.enter) return ok(m);
-            }
-            arm(!selected,epoch,created=>{
-                if (!created || !selected || !p.enter || epoch!==generation) return ok(m);
-                bridge.entered(()=>ok(m));
+        next();
+    }
+    function release(activity){
+        if (activity) service.activityManager.complete(activity,()=>{});
+    }
+    function stop(){
+        const w=watch;
+        watch=null;
+        if (!w) return;
+        clearTimeout(w.retry);
+        clearTimeout(w.pcRetry);
+        if (w.unsubscribe) w.unsubscribe();
+        bridge.disable();
+        release(w.activity);
+    }
+    function activate(w){
+        if (watch!==w || !w.selected || w.paused || w.pending) return;
+        bridge.entered(retry=>{
+            if (!retry || watch!==w || !w.selected || w.pcRetry) return;
+            w.pcRetry=setTimeout(()=>{w.pcRetry=null;activate(w);},w.delay);
+            w.delay=Math.min(w.delay*2,60000);
+        });
+    }
+    function changed(w,id){
+        if (watch!==w) return;
+        w.backoff=5000;
+        const selected=id===cfg.inputAppId;
+        if (selected===w.selected) return;
+        w.selected=selected;
+        clearTimeout(w.pcRetry);
+        w.pcRetry=null;
+        w.delay=5000;
+        if (!selected) {
+            pause(w,false);
+            bridge.left();
+        }
+        if (w.pending) {
+            if (w.creating) return;
+            // Do not open the overlay on top of the setup screen.
+            w.creating=true;
+            const activity={
+                name,description:"Restore Couch Remote HDMI monitoring",
+                type:{background:true,persist:true,power:false},
+                schedule:{precise:true,interval:"00d00h01m00s"},
+                callback:{method:"luna://"+cfg.appId+".service/resumeHDMI",params:{token}}
+            };
+            service.call(manager+"create",{activity,start:true,replace:true},m=>{
+                if (watch!==w) return;
+                if (!m.payload.returnValue) return abort(w,"TV declined background monitoring");
+                try { fs.writeFileSync(marker,token,{mode:0o600}); }
+                catch (_) { return abort(w,"Cannot save automatic HDMI setting"); }
+                const request=w.pending;
+                w.pending=null;
+                w.paused=w.selected;
+                busy=false;
+                configuring=null;
+                ok(request);
             });
+        } else if (selected) activate(w);
+    }
+    function abort(w,reason) {
+        if (watch!==w) return;
+        configuring=null;
+        stop();
+        remove(marker);
+        busy=true;
+        cleanup(()=>{
+            busy=false;
+            if (w.pending && !w.cancelled) fail(w.pending,reason);
+        });
+    }
+    function listen(w) {
+        if (watch!==w) return;
+        const unsubscribe=monitor(id=>changed(w,id),(reason,retry)=>{
+            if (watch!==w) return;
+            w.selected=undefined;
+            clearTimeout(w.pcRetry);
+            w.pcRetry=null;
+            bridge.disable();
+            if (w.pending || !retry) return abort(w,reason);
+            w.retry=setTimeout(()=>listen(w),w.backoff);
+            w.backoff=Math.min(w.backoff*2,60000);
+        },!!w.pending);
+        if (watch===w) w.unsubscribe=unsubscribe;
+        else unsubscribe();
+    }
+    function start(pending){
+        const w=watch={pending,backoff:5000,paused:!pending && savedMode()==="paused"};
+        service.activityManager.create("CouchRemoteHDMIListener",activity=>{
+            if (watch!==w) return release(activity);
+            if (!activity) return abort(w,"TV declined the HDMI listener");
+            w.activity=activity;
+            listen(w);
+        });
+    }
+    const setup=service.register("automatic");
+    setup.on("cancel",m=>{
+        if (!configuring || configuring.uniqueToken!==m.uniqueToken) return;
+        configuring=null;
+        if (watch && watch.pending) {
+            watch.cancelled=true;
+            abort(watch);
+        }
+    });
+    setup.on("request",m=>{
+        const p=m.payload;
+        if (!p || p.capability!==cfg.capability || typeof p.enable!=="boolean" || busy) return fail(m);
+        busy=true;
+        configuring=p.enable?m:null;
+        stop();
+        const removed=remove(marker);
+        cleanup(clean=>{
+            if (p.enable && configuring!==m) { busy=false; return; }
+            if (!removed || !clean) {
+                busy=false;
+                configuring=null;
+                return fail(m,"Cannot remove previous HDMI activities");
+            }
+            if (p.enable) return start(m);
+            busy=false;
+            if (!remove("./SsapClientKey")) return fail(m,"HDMI off. Cannot delete saved TV permission.");
+            ok(m);
         });
     });
+    service.register("resumeHDMI").on("request",m=>{
+        if (!m.payload || m.payload.token!==token) return fail(m);
+        if (!busy && !watch && savedMode()!=="off") start(null);
+        ok(m);
+    });
+    // Preserve the user's explicit stop across transient SSAP disconnects.
+    bridge.onStop(()=>{ if (watch && watch.selected) pause(watch,true); });
+    if (savedMode()!=="off") start(null);
 };
