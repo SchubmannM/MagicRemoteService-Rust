@@ -58,30 +58,34 @@ module.exports=function automatic(service,cfg,bridge,monitor) {
         bridge.disable();
         release(w.activity);
     }
-    function unwatchSignal(w){
+    function unwatchSignal(w,providerCancelled=false){
         const sub=w.input;
         w.input=null;
         w.signal=false;
         clearTimeout(w.inputTimer);
-        if (sub) { try { sub.cancel(); } catch (_) {} }
+        if (sub && !providerCancelled) { try { sub.cancel(); } catch (_) {} }
     }
     function watchSignal(w){
-        if (watch!==w || !w.selected || w.paused || w.input || w.failures>=maxFailedLaunches) return;
+        if (watch!==w || w.foreground!==cfg.inputAppId || w.paused || w.input || w.failures>=maxFailedLaunches) return;
         // EIM is public on the C6. Wait for a positive signal on the actual
         // paired port. A foreground HDMI app can be showing "No signal".
         let sub;
-        function unavailable(){
+        function unavailable(providerCancelled=false){
             if (watch!==w || w.input!==sub) return;
-            unwatchSignal(w);
+            unwatchSignal(w,providerCancelled);
             clearTimeout(w.pcRetry);
             w.pcRetry=null;
             bridge.disable("HDMI status unavailable");
+            if (w.failures>=maxFailedLaunches) return;
             w.inputTimer=setTimeout(()=>watchSignal(w),w.inputDelay);
             w.inputDelay=Math.min(w.inputDelay*2,60000);
         }
         try {
             sub=w.input=service.subscribe("luna://com.webos.service.eim/getAllInputStatus",{subscribe:true});
             w.inputTimer=setTimeout(unavailable,5000);
+            // webOS can end the subscription without a final status response.
+            // Invalidate the signal before reconnecting or accepting another ticket.
+            sub.on("cancel",()=>unavailable(true));
             sub.on("response",m=>{
                 if (watch!==w || w.input!==sub) return;
                 const p=m.payload || {};
@@ -106,9 +110,9 @@ module.exports=function automatic(service,cfg,bridge,monitor) {
         }
     }
     function activate(w){
-        if (watch!==w || !w.selected || !w.signal || w.paused || w.pending || w.failures>=maxFailedLaunches) return;
+        if (watch!==w || w.foreground!==cfg.inputAppId || !w.signal || w.paused || w.pending || w.failures>=maxFailedLaunches) return;
         bridge.entered(({retry,stable,launched,controlled})=>{
-            if (watch!==w || !w.selected) return;
+            if (watch!==w || w.foreground!==cfg.inputAppId) return;
             // Do not charge a sleeping PC or a failed TLS handshake against
             // the visible launch budget. A usable session resets the budget.
             if (controlled) w.failures=0;
@@ -125,16 +129,24 @@ module.exports=function automatic(service,cfg,bridge,monitor) {
     function changed(w,id){
         if (watch!==w) return;
         w.backoff=5000;
+        if (id===w.foreground) return;
+        const wasSelected=w.foreground===cfg.inputAppId;
+        w.foreground=id;
         const selected=id===cfg.inputAppId;
-        if (selected===w.selected) return;
-        w.selected=selected;
         clearTimeout(w.pcRetry);
         w.pcRetry=null;
         w.delay=w.inputDelay=5000;
         if (!selected) {
-            w.failures=0;
             unwatchSignal(w);
-            pause(w,false);
+            // Some TVs may promote the floating overlay to foreground.
+            // Closing it exposes the same HDMI input. Only a different
+            // app or input can clear this pause and reset the retry limit.
+            if (id===cfg.appId || !id.trim()) {
+                if (wasSelected && !w.pending) pause(w,true);
+            } else {
+                w.failures=0;
+                pause(w,false);
+            }
             bridge.left();
         }
         if (w.pending) {
@@ -154,7 +166,7 @@ module.exports=function automatic(service,cfg,bridge,monitor) {
                 catch (_) { return abort(w,"Cannot save automatic HDMI setting"); }
                 const request=w.pending;
                 w.pending=null;
-                w.paused=w.selected;
+                w.paused=w.foreground===cfg.inputAppId;
                 busy=false;
                 configuring=null;
                 ok(request);
@@ -176,7 +188,7 @@ module.exports=function automatic(service,cfg,bridge,monitor) {
         if (watch!==w) return;
         const unsubscribe=monitor(id=>changed(w,id),(reason,retry)=>{
             if (watch!==w) return;
-            w.selected=undefined;
+            w.foreground=undefined;
             unwatchSignal(w);
             clearTimeout(w.pcRetry);
             w.pcRetry=null;
@@ -233,7 +245,7 @@ module.exports=function automatic(service,cfg,bridge,monitor) {
     });
     // Preserve the user's explicit stop across transient SSAP disconnects.
     bridge.onStop(()=>{
-        if (!watch || !watch.selected) return;
+        if (!watch || watch.foreground!==cfg.inputAppId) return;
         clearTimeout(watch.pcRetry);
         watch.pcRetry=null;
         unwatchSignal(watch);

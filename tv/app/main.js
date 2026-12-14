@@ -333,12 +333,6 @@ function configureAutomatic(enable) {
         onFailure:e=>end(e?.errorText || (enable?"Automatic HDMI unavailable. Try manual control.":"Could not confirm removal"))
     });
 }
-const home=[
-    ["Connect on "+hdmi,()=>connect(false)],
-    ["Wait for "+hdmi+" once",()=>connect(true)],
-    ["Enable automatic HDMI",()=>configureAutomatic(true)],
-    ["Disable automatic HDMI",()=>configureAutomatic(false)]
-];
 function relaunch(ticket) {
     ++generation;
     clearTimeout(closeTimer);
@@ -391,6 +385,12 @@ function loadPairing(){
                 cfg=data;
                 hdmi=cfg.inputId.replace("_"," ");
                 service="luna://"+cfg.appId+".service";
+                const home=[
+                    ["Connect on "+hdmi,()=>connect(false)],
+                    ["Wait for "+hdmi+" once",()=>connect(true)],
+                    ["Enable automatic HDMI",()=>configureAutomatic(true)],
+                    ["Disable automatic HDMI",()=>configureAutomatic(false)]
+                ];
                 if (cfg.allowWake) home.push(["Wake PC",()=>channel("wake",{},{
                     onSuccess:()=>tip("Wake request sent"),onFailure:()=>tip("Wake unavailable")
                 })]);

@@ -137,6 +137,8 @@ function overlay(ticket,fault){
         assert.deepEqual(Object.keys(requests),[]);
         assert(get("pad").hidden);
         assert.equal(get("choices").children.length,5);
+        assert.equal(get("choices").children[0].text,"Connect on HDMI 2");
+        assert.equal(get("choices").children[1].text,"Wait for HDMI 2 once");
         if(wait)press(40);
         press(13);
         assert(!requests.launch);
@@ -174,6 +176,14 @@ for (const key of [461,13]){
     const {press,window}=overlay(null,"invalid");
     press(key);
     assert(window.closed);
+}
+{
+    const {get,config}=overlay(null,"stall");
+    assert.equal(get("choices").children.length,0);
+    config.responseText=JSON.stringify({...cfg,inputId:"HDMI_4",inputAppId:"com.webos.app.hdmi4"});
+    config.onload();
+    assert.equal(get("choices").children[0].text,"Connect on HDMI 4");
+    assert.equal(get("choices").children[1].text,"Wait for HDMI 4 once");
 }
 {
     const {document,config,requests}=overlay(null,"stall");

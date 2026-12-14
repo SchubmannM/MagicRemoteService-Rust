@@ -394,6 +394,89 @@ assert(!boot().requests.length);
     assert(rig.inputs.at(-1).cancelled && ![...rig.timers].some(t=>!t.repeat));
     rig.setup(false);
 }
+// A floating app may be reported as foreground by SSAP. Closing it must
+// not trigger another launch when webOS exposes the same HDMI input again.
+for (const claimed of [false,true]) {
+    const rig=boot();
+    const setup=rig.setup(true);
+    let feed=rig.register();
+    feed.authorize();feed.change(cfg.appId);
+    assert(setup[0].returnValue,"setup can start in Couch Remote");
+    feed.change(cfg.inputAppId);
+    const peer=rig.verified();
+    const client=claimed && rig.send("control",{...auth,ticket:rig.launches.at(-1)});
+    if (claimed) rig.send("frames",{...auth,active:true,seq:1,frames:[]});
+    for (let i=0;i<8;i++) {
+        feed.change(cfg.appId);
+        feed.change(cfg.inputAppId);
+        if (!rig.sockets.at(-1).destroyed) rig.verified();
+    }
+    assert.equal(rig.launches.length,1,"own overlay must not rearm HDMI");
+    assert(peer.destroyed && (!claimed || client.at(-1).leave));
+    assert(![...rig.timers].some(t=>!t.repeat));
+    assert(storage.get("./AutomaticHDMI").endsWith("-paused"));
+    feed.emit("close");rig.fire(5000);
+    feed=rig.register();feed.authorize();feed.change(cfg.appId);
+    feed.change("");feed.change(cfg.inputAppId);
+    assert.equal(rig.sockets.length,1,"reconnection and blank reports preserve pause");
+    feed.change(cfg.appId);feed.change("home");feed.change(cfg.inputAppId);
+    rig.verified();
+    assert.equal(rig.launches.length,2,"a different app rearms automatic control");
+    rig.setup(false);
+}
+// Loading the saved pause must not rearm the overlay during a service restart.
+{
+    const rig=boot();
+    rig.setup(true);
+    let feed=rig.register();
+    feed.authorize();feed.change("home");feed.change(cfg.inputAppId);
+    rig.verified();
+    feed.change(cfg.appId);
+    const restarted=boot();
+    feed=restarted.register();
+    feed.authorize();feed.change(cfg.appId);feed.change(cfg.inputAppId);
+    assert(!restarted.sockets.length);
+    feed.change("com.webos.app.hdmi3");feed.change(cfg.inputAppId);
+    restarted.verified();
+    assert.equal(restarted.launches.length,1);
+    restarted.setup(false);
+}
+// A provider cancellation invalidates even the most recent positive report.
+// Old callbacks and local cleanup must not start a second listener.
+for (const phase of ["idle","pending","active","retry"]) {
+    const rig=boot(null);
+    rig.setup(true);
+    const feed=rig.register();
+    feed.authorize();feed.change("home");feed.change(cfg.inputAppId);
+    rig.signal(phase!=="idle");
+    const old=rig.inputs.at(-1),peer=rig.sockets.at(-1);
+    let client;
+    if (phase==="active") {
+        rig.verified();
+        client=rig.send("control",{...auth,ticket:rig.launches.at(-1)});
+        rig.send("frames",{...auth,active:true,seq:1,frames:[]});
+    }
+    if (phase==="retry") peer.emit("error",{code:"ECONNREFUSED"});
+    old.emit("cancel");
+    assert(!peer || peer.destroyed);
+    assert(!client || client.at(-1).leave);
+    if (phase==="pending") rig.verified();
+    assert.equal(rig.launches.length,phase==="active"?1:0);
+    old.emit("cancel");
+    assert.equal([...rig.timers].filter(t=>!t.repeat).length,1,"one resubscribe timer");
+    rig.fire(5000);
+    assert.equal(rig.inputs.length,2);
+    old.emit("response",{payload:{devices:[{id:cfg.inputId,activate:true,hdmiSignalExist:true}]}});
+    old.emit("cancel");
+    assert.equal(rig.sockets.length,peer?1:0,"old signal cannot start control");
+    rig.signal(true);
+    assert.equal(rig.sockets.length,peer?2:1,"fresh signal permits control");
+    const second=rig.inputs.at(-1);
+    feed.change("home");
+    second.emit("cancel");
+    assert(second.cancelled && ![...rig.timers].some(t=>!t.repeat));
+    rig.setup(false);
+}
 const renewal=resumed.setup(true);
 s=resumed.register();s.authorize();s.change("home");
 assert(renewal[0].returnValue);
